@@ -1,2 +1,1 @@
-pipecat-ai[smallest,silero,runner,webrtc]
-python-dotenv
+pip install -U "pipecat-ai[smallest,openai,silero,runner,webrtc]" python-dotenv

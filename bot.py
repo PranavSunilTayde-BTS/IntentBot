@@ -1,37 +1,31 @@
 
 import os
-import asyncio
 
 from dotenv import load_dotenv
 from loguru import logger
 
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 
-from pipecat.frames.frames import (
-    Frame,
-    TranscriptionFrame,
-    TTSSpeakFrame,
-    TTSStoppedFrame,
-    VADUserStartedSpeakingFrame,
-    InterruptionFrame,
-)
+from pipecat.frames.frames import LLMRunFrame
 
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import (
+    PipelineParams,
     PipelineWorker,
     ProcessorUnusablePolicy,
 )
 
-from pipecat.processors.audio.vad_processor import VADProcessor
-from pipecat.processors.frame_processor import (
-    FrameDirection,
-    FrameProcessor,
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
 )
 
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
-from pipecat.workers.runner import WorkerRunner
+from pipecat.runner.run import main
 
+from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.smallest.stt import SmallestSTTService
 from pipecat.services.smallest.tts import SmallestTTSService
 
@@ -41,169 +35,95 @@ from pipecat.transports.base_transport import (
     TransportParams,
 )
 
-from intent import detect_intent, get_response
+from pipecat.workers.runner import WorkerRunner
 
 
-load_dotenv()
+load_dotenv(override=True)
 
-API_KEY = os.getenv("SMALLEST_API_KEY")
+SMALLEST_API_KEY = os.getenv("SMALLEST_API_KEY")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
 
-if not API_KEY:
-    raise RuntimeError("SMALLEST_API_KEY is missing in .env")
-
-
-GREETING = (
-    "नमस्ते! मैं Bajaj Markets से बोल रहा हूँ। "
-    "क्या आप personal loan लेने में interested हैं?"
-)
-
-FIRST_REPROMPT = (
-    "Hello, क्या आप मेरी आवाज़ सुन पा रहे हैं? "
-    "क्या आप personal loan में interested हैं?"
-)
-
-FINAL_REPROMPT = (
-    "कोई बात नहीं। हम आपसे बाद में संपर्क करेंगे। धन्यवाद!"
-)
+if not SMALLEST_API_KEY or not OPENAI_API_KEY:
+    raise RuntimeError("Missing API keys in .env")
 
 
-class IntentProcessor(FrameProcessor):
+SYSTEM_PROMPT = """
+You are a professional and friendly outbound voice assistant
+calling from Bajaj Markets.
 
-    def __init__(self):
-        super().__init__()
+Your task is to understand whether the customer is interested
+in a personal loan.
 
-    async def say(self, text: str):
-        logger.info(f"Bot response: {text}")
+Speak naturally in Hinglish (Hindi + English).
 
-        await self.push_frame(TTSSpeakFrame(text))
+Keep every response short, conversational and suitable for
+a real-time phone conversation.
 
-    async def process_frame(
-        self,
-        frame: Frame,
-        direction: FrameDirection
-    ):
-        await super().process_frame(frame, direction)
+Start the conversation by saying:
 
-        if isinstance(frame, TranscriptionFrame):
+Hello! Main Bajaj Markets se bol raha hoon.
+Kya aap personal loan lene mein interested hain?
 
-            user_text = frame.text.strip()
+Understand the customer's intent from the full conversation.
 
-            if user_text:
-                logger.info(f"Customer said: {user_text}")
+Possible intents:
 
-                intent = detect_intent(user_text)
+1. INTERESTED
+2. NOT_INTERESTED
+3. NEED_MORE_INFO
+4. CALLBACK_REQUESTED
+5. QUERY
+6. UNKNOWN
 
-                logger.info(f"Detected intent: {intent}")
+Conversation rules:
 
-                response = get_response(intent)
+- If interested, acknowledge their interest.
+- If not interested, politely close the conversation.
+- If they ask for more information, respond appropriately.
+- If they request a callback, acknowledge their request.
+- If they ask about interest rates or eligibility, do not
+  invent any financial information. Say that the team can
+  explain the available details.
+- If their response is unclear, ask them to repeat.
+- Never pressure the customer.
+- Do not repeatedly pitch the loan.
+- Never invent loan offers, eligibility or interest rates.
 
-                await self.say(response)
-
-        await self.push_frame(frame, direction)
-
-
-class SilenceMonitor(FrameProcessor):
-
-    def __init__(self, intent_processor):
-        super().__init__()
-
-        self.intent_processor = intent_processor
-        self.silence_count = 0
-        self.silence_task = None
-
-    def cancel_silence_timer(self):
-
-        if self.silence_task and not self.silence_task.done():
-            self.silence_task.cancel()
-
-        self.silence_task = None
-
-    def start_silence_timer(self):
-
-        self.cancel_silence_timer()
-
-        if self.silence_count >= 2:
-            return
-
-        self.silence_task = asyncio.create_task(
-            self.handle_silence()
-        )
-
-    async def handle_silence(self):
-
-        try:
-            await asyncio.sleep(5)
-
-            self.silence_count += 1
-
-            logger.warning(
-                f"Customer silence detected: {self.silence_count}"
-            )
-
-            if self.silence_count == 1:
-
-                await self.intent_processor.say(
-                    FIRST_REPROMPT
-                )
-
-            elif self.silence_count == 2:
-
-                await self.intent_processor.say(
-                    FINAL_REPROMPT
-                )
-
-        except asyncio.CancelledError:
-            pass
-
-    async def process_frame(
-        self,
-        frame: Frame,
-        direction: FrameDirection
-    ):
-
-        await super().process_frame(frame, direction)
-
-        if isinstance(frame, TTSStoppedFrame):
-
-            self.start_silence_timer()
-
-        elif isinstance(frame, VADUserStartedSpeakingFrame):
-
-            self.cancel_silence_timer()
-
-            # Stop current bot speech when the customer interrupts.
-            await self.push_frame(
-                InterruptionFrame(),
-                FrameDirection.UPSTREAM
-            )
-
-        elif isinstance(frame, TranscriptionFrame):
-
-            if frame.text.strip():
-                self.cancel_silence_timer()
-                self.silence_count = 0
-
-        await self.push_frame(frame, direction)
+Your responses will be converted into speech.
+Do not use markdown, emojis or bullet points.
+Keep responses concise and natural.
+"""
 
 
 async def run_bot(
     transport: BaseTransport,
-    runner_args: RunnerArguments
+    runner_args: RunnerArguments,
 ):
 
-    logger.info("Starting Bajaj Markets Voice Bot")
+    logger.info("Starting Bajaj Markets AI Voicebot")
 
-    # 1. Smallest AI Speech-to-Text
+    # 1. Smallest AI STT
     stt = SmallestSTTService(
-        api_key=API_KEY,
+        api_key=SMALLEST_API_KEY,
         settings=SmallestSTTService.Settings(
             language=Language.HI,
         ),
     )
 
-    # 2. Smallest AI Text-to-Speech
+    # 2. OpenAI LLM
+    llm = OpenAILLMService(
+        api_key=OPENAI_API_KEY,
+        settings=OpenAILLMService.Settings(
+            model="gpt-4.1-mini",
+            system_instruction=SYSTEM_PROMPT,
+            temperature=0.3,
+            max_completion_tokens=120,
+        ),
+    )
+
+    # 3. Smallest AI TTS
     tts = SmallestTTSService(
-        api_key=API_KEY,
+        api_key=SMALLEST_API_KEY,
         output_format="pcm",
         settings=SmallestTTSService.Settings(
             model="lightning_v3.1_pro",
@@ -212,32 +132,41 @@ async def run_bot(
         ),
     )
 
-    # 3. Voice Activity Detection
-    vad = VADProcessor(
-        vad_analyzer=SileroVADAnalyzer()
+    # 4. Conversation context
+    context = LLMContext()
+
+    user_aggregator, assistant_aggregator = (
+        LLMContextAggregatorPair(
+            context,
+            user_params=LLMUserAggregatorParams(
+                vad_analyzer=SileroVADAnalyzer()
+            ),
+        )
     )
 
-    # 4. Custom processors
-    intent_processor = IntentProcessor()
-
-    silence_monitor = SilenceMonitor(
-        intent_processor
-    )
-
-    # 5. Pipecat pipeline
+    # 5. Pipeline
     pipeline = Pipeline([
         transport.input(),
-        vad,
+
         stt,
-        intent_processor,
+
+        user_aggregator,
+
+        llm,
+
         tts,
-        silence_monitor,
+
         transport.output(),
+
+        assistant_aggregator,
     ])
 
     worker = PipelineWorker(
         pipeline,
-        idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
+        params=PipelineParams(
+            enable_metrics=True,
+            enable_usage_metrics=True,
+        ),
         processor_unusable_policy=ProcessorUnusablePolicy.END,
     )
 
@@ -247,22 +176,25 @@ async def run_bot(
 
     await runner.add_workers(worker)
 
-    # Start conversation after browser connects
+    # 6. Start conversation
     @transport.event_handler("on_client_connected")
     async def on_client_connected(transport, client):
 
         logger.info("Customer connected")
 
-        silence_monitor.silence_count = 0
+        context.add_message({
+            "role": "user",
+            "content": "Start the Bajaj Markets loan enquiry conversation."
+        })
 
-        await intent_processor.say(GREETING)
+        await worker.queue_frames([
+            LLMRunFrame()
+        ])
 
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(transport, client):
 
         logger.info("Customer disconnected")
-
-        silence_monitor.cancel_silence_timer()
 
         await runner.cancel()
 
@@ -271,23 +203,18 @@ async def run_bot(
 
 async def bot(runner_args: RunnerArguments):
 
-    transport_params = {
-        "webrtc": lambda: TransportParams(
-            audio_in_enabled=True,
-            audio_out_enabled=True,
-        ),
-    }
-
     transport = await create_transport(
         runner_args,
-        transport_params,
+        {
+            "webrtc": lambda: TransportParams(
+                audio_in_enabled=True,
+                audio_out_enabled=True,
+            )
+        },
     )
 
     await run_bot(transport, runner_args)
 
 
 if __name__ == "__main__":
-
-    from pipecat.runner.run import main
-
     main()

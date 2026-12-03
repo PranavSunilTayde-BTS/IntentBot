@@ -1,81 +1,82 @@
 
-def detect_intent(text: str) -> str:
-    text = text.lower().strip()
-
-    if not text:
-        return "UNKNOWN"
-
-    # Negative responses first
-    negative = [
-        "not interested",
-        "don't want",
-        "do not want",
-        "no loan",
-        "nahi chahiye",
-        "interested nahi",
-        "loan nahi chahiye",
-        "no thank you",
-    ]
-
-    if any(phrase in text for phrase in negative):
-        return "NOT_INTERESTED"
-
-    callback = [
-        "call later",
-        "call me later",
-        "baad mein call",
-        "busy right now",
-        "later",
-    ]
-
-    if any(phrase in text for phrase in callback):
-        return "CALLBACK_REQUESTED"
-
-    more_info = [
-        "not sure",
-        "maybe",
-        "tell me more",
-        "more information",
-        "interest rate",
-        "what is the rate",
-    ]
-
-    if any(phrase in text for phrase in more_info):
-        return "NEED_MORE_INFO"
-
-    positive = [
-        "yes",
-        "haan",
-        "ji haan",
-        "interested",
-        "loan chahiye",
-        "i want a loan",
-        "sure",
-    ]
-
-    if any(phrase in text for phrase in positive):
-        return "INTERESTED"
-
-    return "UNKNOWN"
+from typing import Optional, Literal
+from pydantic import BaseModel, Field
 
 
-def get_response(intent: str) -> str:
+class CustomerIntent(BaseModel):
+    intent: Literal[
+        "INTERESTED",
+        "NOT_INTERESTED",
+        "NEED_MORE_INFO",
+        "CALLBACK_REQUESTED",
+        "QUERY",
+        "UNKNOWN"
+    ] = Field(description="Customer's detected intent")
 
-    responses = {
-        "INTERESTED":
-            "बहुत अच्छा! हमारी टीम आपसे personal loan की details share करने के लिए संपर्क करेगी। धन्यवाद!",
+    customer_response: str = Field(
+        description="Original customer response"
+    )
 
-        "NOT_INTERESTED":
-            "कोई बात नहीं। आपका समय देने के लिए धन्यवाद। आपका दिन शुभ हो!",
+    topic: Optional[str] = Field(
+        default=None,
+        description="Topic of the customer's query, if any"
+    )
 
-        "CALLBACK_REQUESTED":
-            "बिल्कुल। हमारी टीम आपसे बाद में संपर्क करेगी। धन्यवाद!",
+    confidence: Literal[
+        "HIGH",
+        "MEDIUM",
+        "LOW"
+    ] = Field(description="Confidence in intent detection")
 
-        "NEED_MORE_INFO":
-            "ज़रूर! हमारी टीम आपको personal loan की details और available offers समझाएगी।",
 
-        "UNKNOWN":
-            "माफ़ कीजिए, मैं आपकी बात समझ नहीं पाया। क्या आप personal loan में interested हैं?"
-    }
+SYSTEM_INSTRUCTIONS = """
+You are an intent detection assistant for Bajaj Markets.
 
-    return responses.get(intent, responses["UNKNOWN"])
+Analyze the customer's latest response in the context
+of the ongoing personal loan conversation.
+
+Identify exactly one intent from:
+
+INTERESTED:
+Customer wants a personal loan or expresses clear interest.
+
+NOT_INTERESTED:
+Customer clearly declines the loan.
+
+NEED_MORE_INFO:
+Customer wants additional information before deciding.
+
+CALLBACK_REQUESTED:
+Customer asks to be contacted later.
+
+QUERY:
+Customer asks a question about the loan, eligibility,
+interest rates, or other loan details.
+
+UNKNOWN:
+Customer response is unclear or unrelated.
+
+Important rules:
+
+1. Understand Hindi, English and Hinglish.
+2. Consider the full conversation context.
+3. Do not classify someone as interested merely because
+   they use the word "interested" in a negative sentence.
+4. Do not assume interest if the customer is only asking
+   a question.
+5. If the customer says "call me tomorrow", classify
+   as CALLBACK_REQUESTED.
+6. If the customer says "I am not sure", classify
+   as NEED_MORE_INFO.
+7. Return only the structured intent fields.
+8. Never invent the customer's response.
+"""
+
+
+def get_intent_prompt(customer_response: str) -> str:
+    return f"""
+    Analyze this customer response and identify the intent.
+
+    Customer response:
+    {customer_response}
+    """
