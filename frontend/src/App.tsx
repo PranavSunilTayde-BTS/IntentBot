@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { PipecatClient } from "@pipecat-ai/client-js";
-import { SmallWebRTCTransport } from "@pipecat-ai/small-webrtc-transport";
+import { ProtobufFrameSerializer, WebSocketTransport, WavMediaManager } from "@pipecat-ai/websocket-transport";
 import { Headphones, LoaderCircle, Mic, MicOff, Phone, ShieldCheck, Sparkles, Volume2 } from "lucide-react";
 
 type SessionState = "idle" | "requesting-mic" | "connecting" | "starting-assistant" | "connected" | "disconnecting" | "error";
@@ -55,6 +55,7 @@ export default function App() {
   const clientRef = useRef<PipecatClient | null>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
   const disconnectRequestedRef = useRef(false);
+  const peerConnectedRef = useRef(false);
   const [sessionState, setSessionState] = useState<SessionState>("idle");
   const [muted, setMuted] = useState(false);
   const [errorText, setErrorText] = useState("");
@@ -80,6 +81,7 @@ export default function App() {
     setMessages([]);
     setMuted(false);
     disconnectRequestedRef.current = false;
+    peerConnectedRef.current = false;
 
     try {
       if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
@@ -92,16 +94,21 @@ export default function App() {
       microphoneStream.getTracks().forEach((track) => track.stop());
 
       setSessionState("connecting");
-      const configResponse = await fetch("/api/ice-config");
-      if (!configResponse.ok) throw new Error("Could not load WebRTC connection settings.");
-      const { iceServers } = (await configResponse.json()) as { iceServers: RTCIceServer[] };
-      const transport = new SmallWebRTCTransport({ iceServers });
+      const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+      const transport = new WebSocketTransport({
+        wsUrl: `${wsProtocol}//${window.location.host}/ws/voice`,
+        serializer: new ProtobufFrameSerializer(),
+        mediaManager: new WavMediaManager(),
+      });
       const client = new PipecatClient({
         transport,
         enableMic: true,
         enableCam: false,
         callbacks: {
-          onConnected: () => setSessionState("starting-assistant"),
+          onConnected: () => {
+            peerConnectedRef.current = true;
+            setSessionState("starting-assistant");
+          },
           onBotReady: () => {
             setErrorText("");
             setSessionState("connected");
@@ -143,9 +150,11 @@ export default function App() {
       clientRef.current = client;
       setSessionState("starting-assistant");
       await withTimeout(
-        client.connect({ webrtcRequestParams: { endpoint: "/api/offer" } }),
+        client.connect(),
         45000,
-        "The assistant did not become ready in 45 seconds. Check the backend terminal for a pipeline or API error.",
+        peerConnectedRef.current
+          ? "The voice connection opened, but the assistant did not become ready. Check the backend terminal for a pipeline or API error."
+          : "The voice WebSocket did not connect. Confirm the backend is running and open the page from this app's local address.",
       );
       setSessionState("connected");
     } catch (error) {

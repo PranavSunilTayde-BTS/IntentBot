@@ -10,7 +10,6 @@ from dotenv import load_dotenv
 
 @dataclass(frozen=True)
 class Settings:
-    smallest_api_key: Optional[str] = None
     openai_api_key: Optional[str] = None
     openai_model: str = "gpt-4.1-mini"
     allowed_origins: Tuple[str, ...] = (
@@ -27,7 +26,6 @@ class Settings:
         origins = os.getenv("ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173")
         stun_servers = os.getenv("WEBRTC_STUN_URLS", "stun:stun.l.google.com:19302")
         return cls(
-            smallest_api_key=os.getenv("SMALLEST_API_KEY"),
             openai_api_key=os.getenv("OPENAI_API_KEY"),
             openai_model=os.getenv("OPENAI_MODEL", "gpt-4.1-mini"),
             allowed_origins=tuple(value.strip() for value in origins.split(",") if value.strip()),
@@ -37,8 +35,6 @@ class Settings:
 
     def validate(self) -> None:
         missing = []
-        if not self.smallest_api_key:
-            missing.append("SMALLEST_API_KEY")
         if not self.openai_api_key:
             missing.append("OPENAI_API_KEY")
         if missing:

@@ -15,7 +15,7 @@ from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.openai.stt import OpenAISTTService
-from pipecat.services.smallest.tts import SmallestTTSService
+from pipecat.services.openai.tts import OpenAITTSService
 from pipecat.transcriptions.language import Language
 from pipecat.transports.base_transport import BaseTransport, TransportParams
 
@@ -42,13 +42,13 @@ async def run_pipeline(
             max_completion_tokens=120,
         ),
     )
-    tts = SmallestTTSService(
-        api_key=settings.smallest_api_key,
-        output_format="pcm",
-        settings=SmallestTTSService.Settings(
-            model="lightning_v3.1_pro",
-            voice="meher",
+    tts = OpenAITTSService(
+        api_key=settings.openai_api_key,
+        settings=OpenAITTSService.Settings(
+            model="gpt-4o-mini-tts",
+            voice="nova",
             language=Language.HI,
+            instructions="Speak clearly and naturally in Hindi-English Hinglish, in a warm conversational voice.",
         ),
     )
 
@@ -93,6 +93,11 @@ async def run_pipeline(
         logger.info("Voice session disconnected")
         await runner.cancel()
 
+    @transport.event_handler("on_app_message")
+    async def on_app_message(_transport, message, _sender) -> None:
+        if isinstance(message, dict) and message.get("type") == "client-ready":
+            logger.info("Browser sent RTVI client-ready")
+
     @task.event_handler("on_pipeline_started")
     async def on_pipeline_started(_task, _frame) -> None:
         logger.info("Pipecat voice pipeline started")
@@ -100,6 +105,10 @@ async def run_pipeline(
     @task.event_handler("on_pipeline_error")
     async def on_pipeline_error(_task, frame) -> None:
         logger.error("Pipecat pipeline error: {}", getattr(frame, "error", frame))
+
+    @task.rtvi.event_handler("on_client_ready")
+    async def on_rtvi_client_ready(_rtvi) -> None:
+        logger.info("Pipecat received RTVI client-ready; sending bot-ready")
 
     logger.info("Running Pipecat voice pipeline")
     await runner.run(task)
