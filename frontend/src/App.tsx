@@ -119,8 +119,7 @@ export default function App() {
     <main className="app-shell">
       <header className="topbar">
         <a className="brand" href="/" aria-label="Bajaj Markets home">
-          <span className="brand-mark">B</span>
-          <span className="brand-name">BAJAJ <strong>MARKETS</strong></span>
+          <img className="brand-logo" src="/Bajaj_Markets_Logo_Digital_1_ccb3a5e0a2.png" alt="Bajaj Markets" />
         </a>
         <div className="secure-label"><ShieldCheck size={16} /> Private voice session</div>
       </header>
