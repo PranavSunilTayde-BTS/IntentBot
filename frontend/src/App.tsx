@@ -1,10 +1,35 @@
 import { useEffect, useRef, useState } from "react";
-import { PipecatClient } from "@pipecat-ai/client-js";
-import { ProtobufFrameSerializer, WebSocketTransport, WavMediaManager } from "@pipecat-ai/websocket-transport";
 import { Headphones, LoaderCircle, Mic, MicOff, Phone, ShieldCheck, Sparkles, Volume2 } from "lucide-react";
 
 type SessionState = "idle" | "requesting-mic" | "connecting" | "starting-assistant" | "connected" | "disconnecting" | "error";
-type Message = { id: number; speaker: "You" | "Bajaj assistant"; text: string };
+type Speaker = "You" | "Bajaj assistant";
+type ChatRole = "user" | "assistant";
+type Message = { id: number; speaker: Speaker; text: string };
+type ChatTurn = { role: ChatRole; content: string };
+type RecognitionResultEvent = {
+  resultIndex: number;
+  results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
+};
+type RecognitionErrorEvent = { error: string };
+type BrowserRecognition = {
+  lang: string;
+  continuous: boolean;
+  interimResults: boolean;
+  onresult: ((event: RecognitionResultEvent) => void) | null;
+  onerror: ((event: RecognitionErrorEvent) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+  abort: () => void;
+};
+type BrowserRecognitionConstructor = new () => BrowserRecognition;
+
+declare global {
+  interface Window {
+    SpeechRecognition?: BrowserRecognitionConstructor;
+    webkitSpeechRecognition?: BrowserRecognitionConstructor;
+  }
+}
 
 const stateLabels: Record<SessionState, string> = {
   idle: "Ready when you are",
@@ -41,150 +66,177 @@ function requestMicrophone(): Promise<MediaStream> {
   });
 }
 
-function withTimeout<T>(promise: Promise<T>, milliseconds: number, message: string): Promise<T> {
-  let timer = 0;
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) => {
-      timer = window.setTimeout(() => reject(new Error(message)), milliseconds);
-    }),
-  ]).finally(() => window.clearTimeout(timer));
+async function requestAssistantReply(messages: ChatTurn[]): Promise<string> {
+  const response = await fetch("/api/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ messages }),
+  });
+  const result = (await response.json()) as { reply?: string; detail?: string };
+  if (!response.ok) throw new Error(result.detail || "The Azure OpenAI request failed.");
+  if (!result.reply) throw new Error("Azure OpenAI returned an empty reply.");
+  return result.reply;
 }
 
 export default function App() {
-  const clientRef = useRef<PipecatClient | null>(null);
-  const audioRef = useRef<HTMLAudioElement>(null);
-  const disconnectRequestedRef = useRef(false);
-  const peerConnectedRef = useRef(false);
+  const recognitionRef = useRef<BrowserRecognition | null>(null);
+  const conversationRef = useRef<ChatTurn[]>([]);
+  const activeRef = useRef(false);
+  const mutedRef = useRef(false);
+  const busyRef = useRef(false);
   const [sessionState, setSessionState] = useState<SessionState>("idle");
   const [muted, setMuted] = useState(false);
   const [errorText, setErrorText] = useState("");
   const [messages, setMessages] = useState<Message[]>([]);
-  const [audioBlocked, setAudioBlocked] = useState(false);
 
-  useEffect(() => {
-    return () => {
-      void clientRef.current?.disconnect();
-      clientRef.current = null;
-    };
-  }, []);
-
-  const addMessage = (speaker: Message["speaker"], text: string) => {
+  const addMessage = (speaker: Speaker, text: string) => {
     const cleanText = text.trim();
     if (!cleanText) return;
     setMessages((current) => [...current, { id: Date.now() + Math.random(), speaker, text: cleanText }]);
+  };
+
+  const startListening = () => {
+    if (!activeRef.current || mutedRef.current || busyRef.current || !recognitionRef.current) return;
+    try {
+      recognitionRef.current.start();
+    } catch {
+      // A recognition instance may still be transitioning from its prior turn.
+    }
+  };
+
+  const speakAndResume = (text: string) => {
+    if (!("speechSynthesis" in window)) {
+      busyRef.current = false;
+      setErrorText("Speech playback is unavailable in this browser.");
+      return;
+    }
+    window.speechSynthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = "hi-IN";
+    utterance.rate = 0.96;
+    utterance.onend = () => {
+      busyRef.current = false;
+      if (activeRef.current && !mutedRef.current) window.setTimeout(startListening, 250);
+    };
+    utterance.onerror = () => {
+      busyRef.current = false;
+      if (activeRef.current && !mutedRef.current) window.setTimeout(startListening, 250);
+    };
+    window.speechSynthesis.speak(utterance);
+  };
+
+  const handleUserText = async (text: string) => {
+    const cleanText = text.trim();
+    if (!cleanText || busyRef.current || !activeRef.current) return;
+    busyRef.current = true;
+    recognitionRef.current?.stop();
+    setErrorText("");
+    addMessage("You", cleanText);
+    conversationRef.current = [...conversationRef.current, { role: "user", content: cleanText }];
+
+    try {
+      const reply = await requestAssistantReply(conversationRef.current);
+      conversationRef.current = [...conversationRef.current, { role: "assistant", content: reply }];
+      addMessage("Bajaj assistant", reply);
+      speakAndResume(reply);
+    } catch (error) {
+      busyRef.current = false;
+      setErrorText(error instanceof Error ? error.message : "Unable to get the assistant response.");
+      if (activeRef.current && !mutedRef.current) window.setTimeout(startListening, 300);
+    }
   };
 
   const connect = async () => {
     setSessionState("requesting-mic");
     setErrorText("");
     setMessages([]);
+    conversationRef.current = [];
     setMuted(false);
-    disconnectRequestedRef.current = false;
-    peerConnectedRef.current = false;
+    mutedRef.current = false;
+    busyRef.current = true;
 
     try {
+      const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!Recognition) {
+        throw new Error("Voice recognition is not supported by this browser. Use current Chrome or Edge.");
+      }
       if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
         throw new Error("Microphone access requires localhost or a secure HTTPS connection.");
       }
 
-      // Ask for microphone access explicitly so denial/device errors do not look
-      // like an endless WebRTC connection attempt inside the client SDK.
       const microphoneStream = await requestMicrophone();
       microphoneStream.getTracks().forEach((track) => track.stop());
 
-      setSessionState("connecting");
-      const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-      const transport = new WebSocketTransport({
-        wsUrl: `${wsProtocol}//${window.location.host}/ws/voice`,
-        serializer: new ProtobufFrameSerializer(),
-        mediaManager: new WavMediaManager(),
-      });
-      const client = new PipecatClient({
-        transport,
-        enableMic: true,
-        enableCam: false,
-        callbacks: {
-          onConnected: () => {
-            peerConnectedRef.current = true;
-            setSessionState("starting-assistant");
-          },
-          onBotReady: () => {
-            setErrorText("");
-            setSessionState("connected");
-          },
-          onTransportStateChanged: (state) => {
-            if (state === "connected") setSessionState("starting-assistant");
-          },
-          onDisconnected: () => {
-            if (!disconnectRequestedRef.current) {
-              setSessionState("error");
-              setErrorText("The voice connection closed unexpectedly. Check the backend terminal and try again.");
-            }
-            setMuted(false);
-          },
-          onUserTranscript: (data) => {
-            if (data.final) addMessage("You", data.text);
-          },
-          onBotOutput: (data) => {
-            if (data.will_be_spoken && data.spoken_status === "completed") {
-              addMessage("Bajaj assistant", data.text);
-            }
-          },
-          onTrackStarted: (track) => {
-            if (track.kind !== "audio" || !audioRef.current) return;
-            audioRef.current.srcObject = new MediaStream([track]);
-            void audioRef.current.play().then(() => setAudioBlocked(false)).catch(() => setAudioBlocked(true));
-          },
-          onDeviceError: () => {
-            setErrorText("Microphone access failed. Check browser permissions and try again.");
-            setSessionState("error");
-          },
-          onError: (message) => {
-            const details = message.data as { error?: string } | undefined;
-            setErrorText(details?.error || "The voice session encountered an error.");
-            setSessionState("error");
-          },
-        },
-      });
-      clientRef.current = client;
+      const recognition = new Recognition();
+      recognition.lang = "hi-IN";
+      recognition.continuous = true;
+      recognition.interimResults = false;
+      recognition.onresult = (event) => {
+        for (let index = event.resultIndex; index < event.results.length; index += 1) {
+          const result = event.results[index][0];
+          if (event.results[index].isFinal) {
+            void handleUserText(result.transcript);
+          }
+        }
+      };
+      recognition.onerror = (event) => {
+        if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+          activeRef.current = false;
+          busyRef.current = false;
+          setSessionState("error");
+          setErrorText("Browser speech recognition permission was denied. Allow microphone and speech recognition access, then retry.");
+        } else if (event.error !== "aborted" && event.error !== "no-speech") {
+          setErrorText(`Browser speech recognition error: ${event.error}.`);
+        }
+      };
+      recognition.onend = () => {
+        if (activeRef.current && !mutedRef.current && !busyRef.current) {
+          window.setTimeout(startListening, 250);
+        }
+      };
+      recognitionRef.current = recognition;
+      activeRef.current = true;
       setSessionState("starting-assistant");
-      await withTimeout(
-        client.connect(),
-        45000,
-        peerConnectedRef.current
-          ? "The voice connection opened, but the assistant did not become ready. Check the backend terminal for a pipeline or API error."
-          : "The voice WebSocket did not connect. Confirm the backend is running and open the page from this app's local address.",
-      );
+
+      const greeting = await requestAssistantReply([]);
+      conversationRef.current = [{ role: "assistant", content: greeting }];
+      addMessage("Bajaj assistant", greeting);
       setSessionState("connected");
+      speakAndResume(greeting);
     } catch (error) {
-      const client = clientRef.current;
-      clientRef.current = null;
-      if (client) await client.disconnect().catch(() => undefined);
+      activeRef.current = false;
+      busyRef.current = false;
+      recognitionRef.current?.abort();
+      recognitionRef.current = null;
       setSessionState("error");
       setErrorText(error instanceof Error ? error.message : "Unable to start the voice session.");
     }
   };
 
-  const disconnect = async () => {
-    disconnectRequestedRef.current = true;
-    setSessionState("disconnecting");
-    const client = clientRef.current;
-    clientRef.current = null;
-    try {
-      await client?.disconnect();
-    } finally {
-      setSessionState("idle");
-      setMuted(false);
-      if (audioRef.current) audioRef.current.srcObject = null;
-    }
+  const disconnect = () => {
+    activeRef.current = false;
+    mutedRef.current = false;
+    busyRef.current = false;
+    recognitionRef.current?.abort();
+    recognitionRef.current = null;
+    window.speechSynthesis?.cancel();
+    setMuted(false);
+    setSessionState("idle");
   };
 
   const toggleMute = () => {
     const nextMuted = !muted;
-    clientRef.current?.enableMic(!nextMuted);
     setMuted(nextMuted);
+    mutedRef.current = nextMuted;
+    if (nextMuted) recognitionRef.current?.stop();
+    else startListening();
   };
+
+  useEffect(() => () => {
+    activeRef.current = false;
+    recognitionRef.current?.abort();
+    window.speechSynthesis?.cancel();
+  }, []);
 
   const active = sessionState === "connected";
   const busy = sessionState === "requesting-mic" || sessionState === "connecting" || sessionState === "starting-assistant" || sessionState === "disconnecting";
@@ -220,10 +272,9 @@ export default function App() {
             <span className={`status-dot ${active ? "online" : sessionState === "error" ? "failed" : ""}`} />
             <span>{stateLabels[sessionState]}</span>
           </div>
-          <p className="call-hint">{active ? "Speak naturally in Hindi, English, or Hinglish." : sessionState === "requesting-mic" ? "Allow microphone access in the browser permission prompt." : sessionState === "starting-assistant" ? "Microphone is ready. Waiting for the assistant service to finish starting." : "Tap below to begin. Your browser will ask for microphone access."}</p>
+          <p className="call-hint">{active ? "Speak naturally in Hindi, English, or Hinglish." : sessionState === "requesting-mic" ? "Allow microphone access in the browser permission prompt." : sessionState === "starting-assistant" ? "Connecting to Azure OpenAI and preparing the greeting." : "Tap below to begin. Your browser will ask for microphone access."}</p>
 
           {errorText && <p className="error-message" role="alert">{errorText}</p>}
-          {audioBlocked && <button className="audio-retry" onClick={() => void audioRef.current?.play()}>Tap to enable assistant audio</button>}
 
           <div className="call-actions">
             {active ? (
@@ -231,7 +282,7 @@ export default function App() {
                 <button className={`control-button ${muted ? "muted" : ""}`} onClick={toggleMute} aria-label={muted ? "Unmute microphone" : "Mute microphone"}>
                   {muted ? <MicOff size={20} /> : <Mic size={20} />}
                 </button>
-                <button className="hangup-button" onClick={() => void disconnect()}><Phone size={19} /> End conversation</button>
+                <button className="hangup-button" onClick={disconnect}><Phone size={19} /> End conversation</button>
               </>
             ) : (
               <button className="start-button" disabled={busy} onClick={() => void connect()}>
@@ -240,7 +291,7 @@ export default function App() {
               </button>
             )}
           </div>
-          <p className="privacy-copy">Your voice is processed by our AI service providers to respond in real time.</p>
+          <p className="privacy-copy">Speech recognition uses your browser’s speech service. Recognized text is sent to Azure OpenAI; this app does not upload audio to its backend.</p>
         </section>
 
         <section className="transcript-card" aria-label="Conversation transcript">
@@ -258,7 +309,6 @@ export default function App() {
         </section>
       </section>
       <footer className="footer"><span>© Bajaj Markets</span><span>For information only · Subject to eligibility and applicable terms</span></footer>
-      <audio ref={audioRef} autoPlay playsInline />
     </main>
   );
 }

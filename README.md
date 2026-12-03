@@ -1,25 +1,24 @@
 # Bajaj Markets Voice Assistant
 
-A modular Pipecat voice assistant with a FastAPI WebSocket audio service and a React browser interface. Each browser call gets an isolated Pipecat pipeline; microphone and assistant audio travel over one WebSocket connection, so there is no WebRTC ICE/UDP/TURN negotiation.
+A browser voice assistant with a FastAPI Azure OpenAI chat endpoint and React interface. The browser handles speech recognition and speech playback; only recognized conversation text is sent to Azure OpenAI. This removes the separate OpenAI STT/TTS key requirement and avoids WebRTC ICE/UDP/TURN negotiation.
 
 ## Project layout
 
 - `app/config.py` — environment configuration and startup validation.
 - `app/prompts.py` — assistant behavior instructions.
-- `app/bot.py` — one STT → LLM → TTS Pipecat pipeline per session.
-- `app/main.py` — FastAPI health/readiness endpoints and the voice WebSocket route.
+- `app/main.py` — FastAPI health/readiness and Azure OpenAI chat endpoints.
 - `frontend/` — React + TypeScript voice UI.
-- `tests/` — API readiness and WebRTC configuration checks.
+- `tests/` — API readiness, Azure configuration, and chat endpoint checks.
 
 ## Local development
 
-1. Copy `.env.example` to `.env` and set a valid OpenAI API key. Never commit `.env`.
+1. Copy `.env.example` to `.env`. Set `OPENAI_API_KEY` to your Azure OpenAI key (or set `AZURE_OPENAI_API_KEY` to the same value), and set the endpoint and deployment name. Never commit `.env`.
 2. Install Python dependencies from `requirements.txt` (use Python 3.10+).
 3. Start the backend with `uvicorn app.main:app --reload --host 127.0.0.1 --port 8000`.
 4. In another terminal, run `npm install` and `npm run dev` from `frontend/`, then open `http://127.0.0.1:5173`.
 5. Grant microphone permission. The browser requires HTTPS outside `localhost`.
 
-The Vite development server proxies API requests and upgrades `/ws/voice` to the local FastAPI service. To serve the UI from FastAPI, run `npm run build` in `frontend/`; FastAPI serves the generated `frontend/dist` directory when present.
+The Vite development server proxies API requests to FastAPI. To serve the UI from FastAPI, run `npm run build` in `frontend/`; FastAPI serves the generated `frontend/dist` directory when present.
 
 ## Tests and production build
 
@@ -31,4 +30,4 @@ The Vite development server proxies API requests and upgrades `/ws/voice` to the
 
 ## Voice pipeline
 
-Browser microphone → OpenAI speech recognition → OpenAI response → OpenAI speech synthesis → browser audio playback. All three AI stages use the same server-side OpenAI key; this removes the Smallest TTS endpoint that was returning HTTP 403. Disconnecting a call cancels its pipeline.
+Browser microphone → browser speech-recognition service → Azure OpenAI chat → browser speech synthesis. The same Azure key can be supplied through either `OPENAI_API_KEY` or `AZURE_OPENAI_API_KEY`. Browser speech recognition may use the browser vendor's speech service; recognized text is sent to the configured Azure deployment. This app does not store audio or chat history.

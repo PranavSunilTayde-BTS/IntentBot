@@ -1,33 +1,52 @@
-"""FastAPI application and WebSocket voice endpoint."""
+"""FastAPI application and Azure OpenAI chat endpoint."""
 
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import List, Literal, Optional
 
-from fastapi import FastAPI, HTTPException, WebSocket
+from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
-from pipecat.runner.types import RunnerArguments
-from pipecat.serializers.protobuf import ProtobufFrameSerializer
-from pipecat.transports.websocket.fastapi import (
-    FastAPIWebsocketParams,
-    FastAPIWebsocketTransport,
-)
+from openai import AsyncAzureOpenAI
+from pydantic import BaseModel, Field
 
-from app.bot import run_pipeline
 from app.config import Settings, get_settings
+from app.prompts import SYSTEM_PROMPT
+
+
+class ChatMessage(BaseModel):
+    role: Literal["user", "assistant"]
+    content: str = Field(min_length=1, max_length=4000)
+
+
+class ChatRequest(BaseModel):
+    messages: List[ChatMessage] = Field(max_length=24)
+
+
+class ChatResponse(BaseModel):
+    reply: str
 
 
 def create_app(settings: Settings = None) -> FastAPI:
     """Create the API app; settings can be injected for tests/deployments."""
     active_settings = settings or get_settings()
+    azure_client: Optional[AsyncAzureOpenAI] = None
+    if active_settings.azure_openai_endpoint and active_settings.azure_openai_api_key:
+        azure_client = AsyncAzureOpenAI(
+            api_key=active_settings.azure_openai_api_key,
+            azure_endpoint=active_settings.azure_openai_endpoint,
+            api_version=active_settings.azure_openai_api_version,
+        )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         active_settings.validate()
-        logger.info("Voice assistant API starting")
+        logger.info("Azure OpenAI voice assistant API starting")
         yield
-        logger.info("Voice assistant API stopped")
+        if azure_client:
+            await azure_client.close()
+        logger.info("Azure OpenAI voice assistant API stopped")
 
     app = FastAPI(
         title="Bajaj Markets Voice Assistant",
@@ -54,26 +73,38 @@ def create_app(settings: Settings = None) -> FastAPI:
             raise HTTPException(status_code=503, detail="Required services are not configured") from error
         return {"status": "ready"}
 
-    @app.websocket("/ws/voice")
-    async def voice_session(websocket: WebSocket) -> None:
-        await websocket.accept()
-        logger.info("Voice WebSocket connected")
-        transport = FastAPIWebsocketTransport(
-            websocket,
-            params=FastAPIWebsocketParams(
-                audio_in_enabled=True,
-                audio_out_enabled=True,
-                serializer=ProtobufFrameSerializer(),
-            ),
-        )
+    @app.post("/api/chat", response_model=ChatResponse, tags=["voice"])
+    async def chat(request: ChatRequest) -> ChatResponse:
+        if azure_client is None:
+            raise HTTPException(status_code=503, detail="Azure OpenAI is not configured")
+        if request.messages and request.messages[-1].role != "user":
+            raise HTTPException(status_code=400, detail="The last conversation message must be from the user")
         try:
-            await run_pipeline(transport, RunnerArguments(), active_settings)
-        except Exception:
-            logger.exception("Voice WebSocket session failed")
-            try:
-                await websocket.close(code=1011, reason="Voice session failed")
-            except Exception:
-                pass
+            result = await azure_client.chat.completions.create(
+                model=active_settings.azure_openai_deployment,
+                messages=[
+                    {"role": "system", "content": SYSTEM_PROMPT},
+                    *[message.model_dump() for message in request.messages],
+                ],
+                temperature=0.3,
+                max_tokens=120,
+            )
+            reply = result.choices[0].message.content
+            if not reply:
+                raise HTTPException(status_code=502, detail="Azure OpenAI returned an empty reply")
+            return ChatResponse(reply=reply)
+        except HTTPException:
+            raise
+        except Exception as error:
+            logger.exception("Azure OpenAI chat request failed")
+            status_code = getattr(error, "status_code", None)
+            if status_code in (401, 403):
+                detail = f"Azure OpenAI rejected the credential (HTTP {status_code}); verify the Azure key and resource endpoint."
+            elif status_code == 404:
+                detail = "Azure OpenAI deployment was not found; check AZURE_OPENAI_DEPLOYMENT."
+            else:
+                detail = "Azure OpenAI chat request failed; check the backend log for the provider error."
+            raise HTTPException(status_code=502, detail=detail) from None
 
     frontend_dist = Path(__file__).resolve().parent.parent / "frontend" / "dist"
     if frontend_dist.is_dir():
