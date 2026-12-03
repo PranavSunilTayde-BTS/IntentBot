@@ -71,6 +71,7 @@ def create_app(settings: Settings = None) -> FastAPI:
         return {"iceServers": [{"urls": url} for url in active_settings.stun_servers]}
 
     def schedule_session(connection) -> None:
+        logger.info("Starting Pipecat session for peer {}", connection.pc_id)
         runner_args = SmallWebRTCRunnerArguments(webrtc_connection=connection)
         task = asyncio.create_task(run_bot(runner_args, active_settings))
         session_tasks.add(task)
@@ -87,15 +88,23 @@ def create_app(settings: Settings = None) -> FastAPI:
 
     @app.post("/api/offer", tags=["voice"])
     async def create_offer(request: SmallWebRTCRequest) -> dict:
+        logger.info("Received WebRTC offer")
+
         async def on_connection(connection) -> None:
+            logger.info("WebRTC peer {} initialized", connection.pc_id)
             schedule_session(connection)
 
-        answer = await webrtc_handler.handle_web_request(
-            request=request,
-            webrtc_connection_callback=on_connection,
-        )
+        try:
+            answer = await webrtc_handler.handle_web_request(
+                request=request,
+                webrtc_connection_callback=on_connection,
+            )
+        except Exception:
+            logger.exception("Failed to process WebRTC offer")
+            raise
         if answer is None:
             raise HTTPException(status_code=503, detail="Could not establish WebRTC session")
+        logger.info("Returned WebRTC answer for peer {}", answer.get("pc_id"))
         return answer
 
     @app.patch("/api/offer", tags=["voice"])

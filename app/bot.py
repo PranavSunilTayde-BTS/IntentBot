@@ -79,7 +79,7 @@ async def run_pipeline(
 
     @transport.event_handler("on_client_connected")
     async def on_client_connected(_transport, _client) -> None:
-        logger.info("Voice session connected")
+        logger.info("WebRTC media connected; starting assistant greeting")
         context.add_message(
             {
                 "role": "user",
@@ -93,6 +93,15 @@ async def run_pipeline(
         logger.info("Voice session disconnected")
         await runner.cancel()
 
+    @task.event_handler("on_pipeline_started")
+    async def on_pipeline_started(_task, _frame) -> None:
+        logger.info("Pipecat voice pipeline started")
+
+    @task.event_handler("on_pipeline_error")
+    async def on_pipeline_error(_task, frame) -> None:
+        logger.error("Pipecat pipeline error: {}", getattr(frame, "error", frame))
+
+    logger.info("Running Pipecat voice pipeline")
     await runner.run(task)
 
 

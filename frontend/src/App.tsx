@@ -1,22 +1,60 @@
 import { useEffect, useRef, useState } from "react";
-import type { PipecatClient } from "@pipecat-ai/client-js";
+import { PipecatClient } from "@pipecat-ai/client-js";
 import { SmallWebRTCTransport } from "@pipecat-ai/small-webrtc-transport";
 import { Headphones, LoaderCircle, Mic, MicOff, Phone, ShieldCheck, Sparkles, Volume2 } from "lucide-react";
 
-type SessionState = "idle" | "connecting" | "connected" | "disconnecting" | "error";
+type SessionState = "idle" | "requesting-mic" | "connecting" | "starting-assistant" | "connected" | "disconnecting" | "error";
 type Message = { id: number; speaker: "You" | "Bajaj assistant"; text: string };
 
 const stateLabels: Record<SessionState, string> = {
   idle: "Ready when you are",
+  "requesting-mic": "Waiting for microphone permission…",
   connecting: "Connecting securely…",
+  "starting-assistant": "Starting the voice assistant…",
   connected: "You’re connected",
   disconnecting: "Ending conversation…",
   error: "Connection needs attention",
 };
 
+function requestMicrophone(): Promise<MediaStream> {
+  return new Promise((resolve, reject) => {
+    let timedOut = false;
+    const timer = window.setTimeout(() => {
+      timedOut = true;
+      reject(new Error("Microphone permission is still pending. Allow microphone access in your browser and try again."));
+    }, 30000);
+
+    navigator.mediaDevices.getUserMedia({ audio: true }).then(
+      (stream) => {
+        window.clearTimeout(timer);
+        if (timedOut) {
+          stream.getTracks().forEach((track) => track.stop());
+          return;
+        }
+        resolve(stream);
+      },
+      (error: unknown) => {
+        window.clearTimeout(timer);
+        if (!timedOut) reject(error);
+      },
+    );
+  });
+}
+
+function withTimeout<T>(promise: Promise<T>, milliseconds: number, message: string): Promise<T> {
+  let timer = 0;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = window.setTimeout(() => reject(new Error(message)), milliseconds);
+    }),
+  ]).finally(() => window.clearTimeout(timer));
+}
+
 export default function App() {
   const clientRef = useRef<PipecatClient | null>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
+  const disconnectRequestedRef = useRef(false);
   const [sessionState, setSessionState] = useState<SessionState>("idle");
   const [muted, setMuted] = useState(false);
   const [errorText, setErrorText] = useState("");
@@ -37,24 +75,45 @@ export default function App() {
   };
 
   const connect = async () => {
-    setSessionState("connecting");
+    setSessionState("requesting-mic");
     setErrorText("");
     setMessages([]);
     setMuted(false);
+    disconnectRequestedRef.current = false;
 
     try {
+      if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
+        throw new Error("Microphone access requires localhost or a secure HTTPS connection.");
+      }
+
+      // Ask for microphone access explicitly so denial/device errors do not look
+      // like an endless WebRTC connection attempt inside the client SDK.
+      const microphoneStream = await requestMicrophone();
+      microphoneStream.getTracks().forEach((track) => track.stop());
+
+      setSessionState("connecting");
       const configResponse = await fetch("/api/ice-config");
       if (!configResponse.ok) throw new Error("Could not load WebRTC connection settings.");
       const { iceServers } = (await configResponse.json()) as { iceServers: RTCIceServer[] };
       const transport = new SmallWebRTCTransport({ iceServers });
-      const client = new (await import("@pipecat-ai/client-js")).PipecatClient({
+      const client = new PipecatClient({
         transport,
         enableMic: true,
         enableCam: false,
         callbacks: {
-          onConnected: () => setSessionState("connected"),
+          onConnected: () => setSessionState("starting-assistant"),
+          onBotReady: () => {
+            setErrorText("");
+            setSessionState("connected");
+          },
+          onTransportStateChanged: (state) => {
+            if (state === "connected") setSessionState("starting-assistant");
+          },
           onDisconnected: () => {
-            setSessionState("idle");
+            if (!disconnectRequestedRef.current) {
+              setSessionState("error");
+              setErrorText("The voice connection closed unexpectedly. Check the backend terminal and try again.");
+            }
             setMuted(false);
           },
           onUserTranscript: (data) => {
@@ -82,7 +141,12 @@ export default function App() {
         },
       });
       clientRef.current = client;
-      await client.connect({ webrtcRequestParams: { endpoint: "/api/offer" } });
+      setSessionState("starting-assistant");
+      await withTimeout(
+        client.connect({ webrtcRequestParams: { endpoint: "/api/offer" } }),
+        45000,
+        "The assistant did not become ready in 45 seconds. Check the backend terminal for a pipeline or API error.",
+      );
       setSessionState("connected");
     } catch (error) {
       const client = clientRef.current;
@@ -94,6 +158,7 @@ export default function App() {
   };
 
   const disconnect = async () => {
+    disconnectRequestedRef.current = true;
     setSessionState("disconnecting");
     const client = clientRef.current;
     clientRef.current = null;
@@ -113,7 +178,7 @@ export default function App() {
   };
 
   const active = sessionState === "connected";
-  const busy = sessionState === "connecting" || sessionState === "disconnecting";
+  const busy = sessionState === "requesting-mic" || sessionState === "connecting" || sessionState === "starting-assistant" || sessionState === "disconnecting";
 
   return (
     <main className="app-shell">
@@ -146,7 +211,7 @@ export default function App() {
             <span className={`status-dot ${active ? "online" : sessionState === "error" ? "failed" : ""}`} />
             <span>{stateLabels[sessionState]}</span>
           </div>
-          <p className="call-hint">{active ? "Speak naturally in Hindi, English, or Hinglish." : "Tap below to begin. Your browser will ask for microphone access."}</p>
+          <p className="call-hint">{active ? "Speak naturally in Hindi, English, or Hinglish." : sessionState === "requesting-mic" ? "Allow microphone access in the browser permission prompt." : sessionState === "starting-assistant" ? "Microphone is ready. Waiting for the assistant service to finish starting." : "Tap below to begin. Your browser will ask for microphone access."}</p>
 
           {errorText && <p className="error-message" role="alert">{errorText}</p>}
           {audioBlocked && <button className="audio-retry" onClick={() => void audioRef.current?.play()}>Tap to enable assistant audio</button>}
