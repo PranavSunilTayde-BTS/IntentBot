@@ -1,0 +1,2 @@
+pipecat-ai[smallest,silero,runner,webrtc]
+python-dotenv
