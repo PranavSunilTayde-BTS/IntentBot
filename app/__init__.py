@@ -1,0 +1,1 @@
+"""Bajaj Markets voice assistant application."""

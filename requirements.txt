@@ -1,1 +1,4 @@
-pip install -U "pipecat-ai[smallest,openai,silero,runner,webrtc]" python-dotenv
+pipecat-ai[smallest,openai,silero,runner,webrtc]==0.0.108
+python-dotenv>=1.0,<2.0
+fastapi>=0.115,<1.0
+uvicorn[standard]>=0.30,<1.0
