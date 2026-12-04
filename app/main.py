@@ -14,8 +14,10 @@ from pydantic import BaseModel, Field
 from app.config import Settings, get_settings
 from app.prompts import SYSTEM_PROMPT
 from app.speech import synthesize_azure_speech, transcribe_azure_speech
+from rag.chain import answer_question, classify_customer_message
 
 MAX_AUDIO_BYTES = 1_000_000
+MAX_OUT_OF_CONTEXT_QUESTIONS = 3
 
 
 class ChatMessage(BaseModel):
@@ -25,10 +27,13 @@ class ChatMessage(BaseModel):
 
 class ChatRequest(BaseModel):
     messages: List[ChatMessage] = Field(max_length=24)
+    out_of_context_count: int = Field(default=0, ge=0, le=MAX_OUT_OF_CONTEXT_QUESTIONS)
 
 
 class ChatResponse(BaseModel):
     reply: str
+    out_of_context_count: int = 0
+    end_call: bool = False
 
 
 class SpeechRequest(BaseModel):
@@ -91,6 +96,39 @@ def create_app(settings: Settings = None) -> FastAPI:
         if request.messages and request.messages[-1].role != "user":
             raise HTTPException(status_code=400, detail="The last conversation message must be from the user")
         try:
+            if request.messages:
+                question = request.messages[-1].content
+                search_query = await classify_customer_message(
+                    azure_client,
+                    active_settings.azure_openai_deployment,
+                    question,
+                )
+                if search_query is not None:
+                    answer = await answer_question(
+                        azure_client,
+                        active_settings.azure_openai_deployment,
+                        question,
+                        search_query,
+                    )
+                    if answer is None:
+                        if request.out_of_context_count >= MAX_OUT_OF_CONTEXT_QUESTIONS:
+                            return ChatResponse(
+                                reply=(
+                                    "Sorry, I don't have that information available. "
+                                    "I’ll end this conversation now. Goodbye."
+                                ),
+                                out_of_context_count=MAX_OUT_OF_CONTEXT_QUESTIONS + 1,
+                                end_call=True,
+                            )
+                        return ChatResponse(
+                            reply="Sorry, I don't have that information available.",
+                            out_of_context_count=request.out_of_context_count + 1,
+                        )
+                    return ChatResponse(
+                        reply=answer,
+                        out_of_context_count=request.out_of_context_count,
+                    )
+
             result = await azure_client.chat.completions.create(
                 model=active_settings.azure_openai_deployment,
                 messages=[
@@ -103,12 +141,15 @@ def create_app(settings: Settings = None) -> FastAPI:
             reply = result.choices[0].message.content
             if not reply:
                 raise HTTPException(status_code=502, detail="Azure OpenAI returned an empty reply")
-            return ChatResponse(reply=reply)
+            return ChatResponse(
+                reply=reply,
+                out_of_context_count=request.out_of_context_count,
+            )
         except HTTPException:
             raise
         except Exception as error:
-            logger.exception("Azure OpenAI chat request failed")
             status_code = getattr(error, "status_code", None)
+            logger.error("Azure OpenAI chat request failed (HTTP {})", status_code or "unknown")
             if status_code in (401, 403):
                 detail = f"Azure OpenAI rejected the credential (HTTP {status_code}); verify the Azure key and resource endpoint."
             elif status_code == 404:
@@ -124,10 +165,11 @@ def create_app(settings: Settings = None) -> FastAPI:
             audio = await synthesize_azure_speech(request.text, active_settings)
             return Response(content=audio, media_type="audio/wav")
         except Exception as error:
-            logger.exception("Azure Speech TTS request failed")
             if "401" in str(error) or "403" in str(error):
+                logger.error("Azure Speech TTS authentication failed (HTTP 401/403)")
                 detail = "Azure Speech rejected the request. Check AZURE_SPEECH_KEY and AZURE_SPEECH_REGION."
             else:
+                logger.error("Azure Speech TTS request failed ({})", type(error).__name__)
                 detail = "Azure Speech could not generate audio. Check the backend log and verify the speech resource region and voice."
             raise HTTPException(status_code=502, detail=detail) from None
 
@@ -159,10 +201,11 @@ def create_app(settings: Settings = None) -> FastAPI:
             text = await transcribe_azure_speech(bytes(audio), active_settings)
             return TranscriptionResponse(text=text)
         except Exception as error:
-            logger.exception("Azure Speech STT request failed")
             if "401" in str(error) or "403" in str(error):
+                logger.error("Azure Speech STT authentication failed (HTTP 401/403)")
                 detail = "Azure Speech rejected the request. Check AZURE_SPEECH_KEY and AZURE_SPEECH_REGION."
             else:
+                logger.error("Azure Speech STT request failed ({})", type(error).__name__)
                 detail = "Azure Speech could not transcribe audio. Check the backend log and verify the speech resource region."
             raise HTTPException(status_code=502, detail=detail) from None
 

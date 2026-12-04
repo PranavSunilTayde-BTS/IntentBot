@@ -6,8 +6,9 @@ A browser voice assistant with a FastAPI Azure OpenAI chat endpoint, Azure Speec
 
 - `app/config.py` — environment configuration and startup validation.
 - `app/prompts.py` — assistant behavior instructions.
-- `app/main.py` — FastAPI health/readiness, Azure OpenAI chat, and Azure Speech endpoints.
+- `app/main.py` — FastAPI health/readiness, Azure OpenAI chat, RAG, and Azure Speech endpoints.
 - `app/speech.py` — One-shot Pipecat pipelines using the official Azure Speech STT and TTS services.
+- `rag/` — Personal-loan knowledge base, FAISS retrieval, and grounded answer generation.
 - `frontend/` — React + TypeScript voice UI.
 - `tests/` — API readiness, Azure configuration, chat, transcription, and synthesis checks.
 
@@ -31,6 +32,8 @@ The Vite development server proxies API requests to FastAPI. To serve the UI fro
 
 ## Voice pipeline
 
-Browser microphone → Pipecat Azure Speech STT → Azure OpenAI chat → Pipecat Azure Speech TTS → browser audio playback. Speech input is captured as mono 16 kHz signed 16-bit PCM, split into utterances after a short silence, and limited to 20 seconds per utterance. Azure OpenAI and Azure Speech use separate resource credentials. The app does not store audio or conversation history.
+Browser microphone → Pipecat Azure Speech STT → Azure OpenAI intent routing → FAISS personal-loan knowledge retrieval and grounded Azure OpenAI answer (for questions) → Pipecat Azure Speech TTS → browser audio playback. Speech input is captured as mono 16 kHz signed 16-bit PCM, split into utterances after a short silence, and limited to 20 seconds per utterance. Azure OpenAI and Azure Speech use separate resource credentials. The app does not store audio or conversation history.
 
 The assistant may make one gentle follow-up offer after a mild initial decline. It must accept a second decline, a clear refusal, or a request not to be contacted without pitching again.
+
+For questions that cannot be answered from the loan knowledge base, the assistant says exactly “Sorry, I don't have that information available.” for the first three unsupported questions in a voice session. On the fourth, it gives a brief closing and ends the browser voice session after speaking it. Conversational replies such as yes/no, greetings, and refusals do not count as unsupported questions.

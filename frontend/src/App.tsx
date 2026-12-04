@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { Headphones, LoaderCircle, Mic, MicOff, Phone, ShieldCheck, Sparkles, Volume2 } from "lucide-react";
 
-type SessionState = "idle" | "requesting-mic" | "connecting" | "starting-assistant" | "connected" | "disconnecting" | "error";
+type SessionState = "idle" | "requesting-mic" | "connecting" | "starting-assistant" | "connected" | "disconnecting" | "ended" | "error";
 type Speaker = "You" | "Bajaj assistant";
 type ChatRole = "user" | "assistant";
 type Message = { id: number; speaker: Speaker; text: string };
 type ChatTurn = { role: ChatRole; content: string };
+type AssistantReply = { reply: string; out_of_context_count: number; end_call: boolean };
 const TARGET_SAMPLE_RATE = 16000;
 const SPEECH_RMS_THRESHOLD = 0.012;
 const SILENCE_DURATION_SAMPLES = TARGET_SAMPLE_RATE * 0.8;
@@ -18,6 +19,7 @@ const stateLabels: Record<SessionState, string> = {
   "starting-assistant": "Starting the voice assistant…",
   connected: "You’re connected",
   disconnecting: "Ending conversation…",
+  ended: "Conversation ended",
   error: "Connection needs attention",
 };
 
@@ -46,16 +48,23 @@ function requestMicrophone(): Promise<MediaStream> {
   });
 }
 
-async function requestAssistantReply(messages: ChatTurn[]): Promise<string> {
+async function requestAssistantReply(
+  messages: ChatTurn[],
+  outOfContextCount = 0,
+): Promise<AssistantReply> {
   const response = await fetch("/api/chat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ messages }),
+    body: JSON.stringify({ messages, out_of_context_count: outOfContextCount }),
   });
-  const result = (await response.json()) as { reply?: string; detail?: string };
+  const result = (await response.json()) as Partial<AssistantReply> & { detail?: string };
   if (!response.ok) throw new Error(result.detail || "The Azure OpenAI request failed.");
   if (!result.reply) throw new Error("Azure OpenAI returned an empty reply.");
-  return result.reply;
+  return {
+    reply: result.reply,
+    out_of_context_count: result.out_of_context_count ?? outOfContextCount,
+    end_call: result.end_call ?? false,
+  };
 }
 
 async function requestAzureTranscription(audio: Uint8Array): Promise<string> {
@@ -118,6 +127,7 @@ export default function App() {
   const silenceSamplesRef = useRef(0);
   const speechStartedRef = useRef(false);
   const conversationRef = useRef<ChatTurn[]>([]);
+  const outOfContextCountRef = useRef(0);
   const activeRef = useRef(false);
   const mutedRef = useRef(false);
   const busyRef = useRef(false);
@@ -140,11 +150,12 @@ export default function App() {
     speechStartedRef.current = false;
   };
 
-  const speakAndResume = async (text: string) => {
+  const speakAndResume = async (text: string, endCallAfterPlayback = false) => {
     const audio = audioRef.current;
     if (!audio) {
       busyRef.current = false;
       setErrorText("Audio playback is unavailable in this browser.");
+      if (endCallAfterPlayback && activeRef.current) disconnect(true);
       return;
     }
     try {
@@ -157,22 +168,34 @@ export default function App() {
       audioUrlRef.current = URL.createObjectURL(blob);
       audio.src = audioUrlRef.current;
       audio.onended = () => {
-        busyRef.current = false;
         if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
         audioUrlRef.current = null;
         audio.removeAttribute("src");
+        if (endCallAfterPlayback) {
+          disconnect(true);
+        } else {
+          busyRef.current = false;
+        }
       };
       audio.onerror = () => {
-        busyRef.current = false;
         setErrorText("Azure Speech audio could not be played by the browser.");
         if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
         audioUrlRef.current = null;
         audio.removeAttribute("src");
+        if (endCallAfterPlayback) {
+          disconnect(true);
+        } else {
+          busyRef.current = false;
+        }
       };
       await audio.play();
     } catch (error) {
-      busyRef.current = false;
       setErrorText(error instanceof Error ? error.message : "Azure Speech could not synthesize speech.");
+      if (endCallAfterPlayback && activeRef.current) {
+        disconnect(true);
+      } else {
+        busyRef.current = false;
+      }
     }
   };
 
@@ -190,11 +213,18 @@ export default function App() {
       }
       addMessage("You", cleanText);
       conversationRef.current = [...conversationRef.current, { role: "user", content: cleanText }];
-      const reply = await requestAssistantReply(conversationRef.current);
+      const assistantReply = await requestAssistantReply(
+        conversationRef.current,
+        outOfContextCountRef.current,
+      );
       if (!activeRef.current) return;
-      conversationRef.current = [...conversationRef.current, { role: "assistant", content: reply }];
-      addMessage("Bajaj assistant", reply);
-      await speakAndResume(reply);
+      outOfContextCountRef.current = assistantReply.out_of_context_count;
+      conversationRef.current = [
+        ...conversationRef.current,
+        { role: "assistant", content: assistantReply.reply },
+      ];
+      addMessage("Bajaj assistant", assistantReply.reply);
+      await speakAndResume(assistantReply.reply, assistantReply.end_call);
     } catch (error) {
       busyRef.current = false;
       if (activeRef.current) {
@@ -288,6 +318,7 @@ export default function App() {
     setErrorText("");
     setMessages([]);
     conversationRef.current = [];
+    outOfContextCountRef.current = 0;
     setMuted(false);
     mutedRef.current = false;
     busyRef.current = true;
@@ -305,10 +336,10 @@ export default function App() {
 
       const greeting = await requestAssistantReply([]);
       if (!activeRef.current) return;
-      conversationRef.current = [{ role: "assistant", content: greeting }];
-      addMessage("Bajaj assistant", greeting);
+      conversationRef.current = [{ role: "assistant", content: greeting.reply }];
+      addMessage("Bajaj assistant", greeting.reply);
       setSessionState("connected");
-      void speakAndResume(greeting);
+      void speakAndResume(greeting.reply);
     } catch (error) {
       activeRef.current = false;
       busyRef.current = false;
@@ -318,7 +349,7 @@ export default function App() {
     }
   };
 
-  const disconnect = () => {
+  const disconnect = (conversationEnded = false) => {
     activeRef.current = false;
     mutedRef.current = false;
     busyRef.current = false;
@@ -332,7 +363,7 @@ export default function App() {
     }
     audioUrlRef.current = null;
     setMuted(false);
-    setSessionState("idle");
+    setSessionState(conversationEnded ? "ended" : "idle");
   };
 
   const toggleMute = () => {
@@ -390,7 +421,7 @@ export default function App() {
             <span className={`status-dot ${active ? "online" : sessionState === "error" ? "failed" : ""}`} />
             <span>{stateLabels[sessionState]}</span>
           </div>
-          <p className="call-hint">{active ? "Speak naturally in Hindi, English, or Hinglish." : sessionState === "requesting-mic" ? "Allow microphone access in the browser permission prompt." : sessionState === "starting-assistant" ? "Connecting to Azure OpenAI and preparing the greeting." : "Tap below to begin. Your browser will ask for microphone access."}</p>
+          <p className="call-hint">{active ? "Speak naturally in Hindi, English, or Hinglish." : sessionState === "requesting-mic" ? "Allow microphone access in the browser permission prompt." : sessionState === "starting-assistant" ? "Connecting to Azure OpenAI and preparing the greeting." : sessionState === "ended" ? "This conversation has ended. You can start a new one whenever you’re ready." : "Tap below to begin. Your browser will ask for microphone access."}</p>
 
           {errorText && <p className="error-message" role="alert">{errorText}</p>}
 
@@ -400,7 +431,7 @@ export default function App() {
                 <button className={`control-button ${muted ? "muted" : ""}`} onClick={toggleMute} aria-label={muted ? "Unmute microphone" : "Mute microphone"}>
                   {muted ? <MicOff size={20} /> : <Mic size={20} />}
                 </button>
-                <button className="hangup-button" onClick={disconnect}><Phone size={19} /> End conversation</button>
+                <button className="hangup-button" onClick={() => disconnect()}><Phone size={19} /> End conversation</button>
               </>
             ) : (
               <button className="start-button" disabled={busy} onClick={() => void connect()}>
