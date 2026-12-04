@@ -4,11 +4,20 @@ import asyncio
 import io
 import wave
 
-from pipecat.frames.frames import EndFrame, ErrorFrame, Frame, TTSAudioRawFrame, TTSSpeakFrame
+from pipecat.frames.frames import (
+    EndFrame,
+    ErrorFrame,
+    Frame,
+    InputAudioRawFrame,
+    TranscriptionFrame,
+    TTSAudioRawFrame,
+    TTSSpeakFrame,
+)
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineParams, PipelineTask
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.services.azure.stt import AzureSTTService
 from pipecat.services.azure.tts import AzureTTSService
 from pipecat.transcriptions.language import Language
 
@@ -31,6 +40,86 @@ class AudioCollector(FrameProcessor):
             elif isinstance(frame, ErrorFrame):
                 self.errors.append(frame.error)
         await self.push_frame(frame, direction)
+
+
+class TranscriptionCollector(FrameProcessor):
+    """Collect a final transcription from the Pipecat STT pipeline."""
+
+    def __init__(self) -> None:
+        super().__init__(name="AzureSpeechTranscriptionCollector")
+        self.transcription: str | None = None
+        self.errors: list[str] = []
+        self.completed = asyncio.Event()
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        if isinstance(frame, TranscriptionFrame) and direction == FrameDirection.DOWNSTREAM:
+            self.transcription = frame.text
+            self.completed.set()
+        elif isinstance(frame, ErrorFrame):
+            self.errors.append(frame.error)
+            self.completed.set()
+        await self.push_frame(frame, direction)
+
+
+async def transcribe_azure_speech(audio: bytes, settings: Settings) -> str:
+    """Transcribe one mono, 16 kHz, signed 16-bit PCM utterance with Azure Speech."""
+    if not audio or len(audio) % 2:
+        raise ValueError("Audio must contain non-empty, 16-bit PCM samples")
+
+    stt = AzureSTTService(
+        api_key=settings.azure_speech_key,
+        region=settings.azure_speech_region,
+        sample_rate=16000,
+        settings=AzureSTTService.Settings(language=Language.HI_IN),
+    )
+    collector = TranscriptionCollector()
+    pipeline = Pipeline([stt, collector])
+    task = PipelineTask(
+        pipeline,
+        params=PipelineParams(
+            audio_in_sample_rate=16000,
+            enable_metrics=False,
+            enable_usage_metrics=False,
+        ),
+        enable_rtvi=False,
+        enable_turn_tracking=False,
+        idle_timeout_secs=None,
+    )
+    runner = PipelineRunner(handle_sigint=False, handle_sigterm=False)
+    started = asyncio.Event()
+
+    @task.event_handler("on_pipeline_started")
+    async def on_pipeline_started(_task, _frame) -> None:
+        started.set()
+
+    @task.event_handler("on_pipeline_error")
+    async def on_pipeline_error(_task, frame) -> None:
+        collector.errors.append(str(getattr(frame, "error", frame)))
+        collector.completed.set()
+
+    runner_task = asyncio.create_task(runner.run(task))
+    try:
+        await asyncio.wait_for(started.wait(), timeout=10)
+        await task.queue_frame(
+            InputAudioRawFrame(audio=audio, sample_rate=16000, num_channels=1)
+        )
+        try:
+            await asyncio.wait_for(collector.completed.wait(), timeout=12)
+        except asyncio.TimeoutError:
+            return ""
+    finally:
+        if not runner_task.done():
+            await task.cancel(reason="Azure Speech STT request completed")
+            try:
+                await asyncio.wait_for(runner_task, timeout=5)
+            except asyncio.TimeoutError:
+                runner_task.cancel()
+                await asyncio.gather(runner_task, return_exceptions=True)
+
+    if collector.errors:
+        raise RuntimeError(collector.errors[0])
+    return collector.transcription or ""
 
 
 async def synthesize_azure_speech(text: str, settings: Settings) -> bytes:

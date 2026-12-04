@@ -6,30 +6,10 @@ type Speaker = "You" | "Bajaj assistant";
 type ChatRole = "user" | "assistant";
 type Message = { id: number; speaker: Speaker; text: string };
 type ChatTurn = { role: ChatRole; content: string };
-type RecognitionResultEvent = {
-  resultIndex: number;
-  results: ArrayLike<{ isFinal: boolean; 0: { transcript: string } }>;
-};
-type RecognitionErrorEvent = { error: string };
-type BrowserRecognition = {
-  lang: string;
-  continuous: boolean;
-  interimResults: boolean;
-  onresult: ((event: RecognitionResultEvent) => void) | null;
-  onerror: ((event: RecognitionErrorEvent) => void) | null;
-  onend: (() => void) | null;
-  start: () => void;
-  stop: () => void;
-  abort: () => void;
-};
-type BrowserRecognitionConstructor = new () => BrowserRecognition;
-
-declare global {
-  interface Window {
-    SpeechRecognition?: BrowserRecognitionConstructor;
-    webkitSpeechRecognition?: BrowserRecognitionConstructor;
-  }
-}
+const TARGET_SAMPLE_RATE = 16000;
+const SPEECH_RMS_THRESHOLD = 0.012;
+const SILENCE_DURATION_SAMPLES = TARGET_SAMPLE_RATE * 0.8;
+const MAX_UTTERANCE_SAMPLES = TARGET_SAMPLE_RATE * 20;
 
 const stateLabels: Record<SessionState, string> = {
   idle: "Ready when you are",
@@ -78,6 +58,19 @@ async function requestAssistantReply(messages: ChatTurn[]): Promise<string> {
   return result.reply;
 }
 
+async function requestAzureTranscription(audio: Uint8Array): Promise<string> {
+  const body = new ArrayBuffer(audio.byteLength);
+  new Uint8Array(body).set(audio);
+  const response = await fetch("/api/transcribe", {
+    method: "POST",
+    headers: { "Content-Type": "application/octet-stream" },
+    body,
+  });
+  const result = (await response.json()) as { text?: string; detail?: string };
+  if (!response.ok) throw new Error(result.detail || "Azure Speech could not transcribe audio.");
+  return result.text?.trim() || "";
+}
+
 async function requestAzureSpeech(text: string): Promise<Blob> {
   const response = await fetch("/api/speech", {
     method: "POST",
@@ -91,10 +84,39 @@ async function requestAzureSpeech(text: string): Promise<Blob> {
   return response.blob();
 }
 
+function floatToPcm16(samples: Float32Array, sampleRate: number): Uint8Array {
+  const ratio = sampleRate / TARGET_SAMPLE_RATE;
+  const outputLength = Math.floor(samples.length / ratio);
+  const output = new Uint8Array(outputLength * 2);
+  const view = new DataView(output.buffer);
+
+  for (let index = 0; index < outputLength; index += 1) {
+    const start = Math.floor(index * ratio);
+    const end = Math.max(start + 1, Math.floor((index + 1) * ratio));
+    let total = 0;
+    for (let sourceIndex = start; sourceIndex < Math.min(end, samples.length); sourceIndex += 1) {
+      total += samples[sourceIndex];
+    }
+    const sample = total / Math.max(1, Math.min(end, samples.length) - start);
+    const clipped = Math.max(-1, Math.min(1, sample));
+    view.setInt16(index * 2, clipped < 0 ? clipped * 0x8000 : clipped * 0x7fff, true);
+  }
+  return output;
+}
+
 export default function App() {
-  const recognitionRef = useRef<BrowserRecognition | null>(null);
+  const microphoneStreamRef = useRef<MediaStream | null>(null);
+  const audioContextRef = useRef<AudioContext | null>(null);
+  const audioSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const audioProcessorRef = useRef<ScriptProcessorNode | null>(null);
+  const silentGainRef = useRef<GainNode | null>(null);
   const audioRef = useRef<HTMLAudioElement>(null);
   const audioUrlRef = useRef<string | null>(null);
+  const utteranceChunksRef = useRef<Uint8Array[]>([]);
+  const utteranceBytesRef = useRef(0);
+  const utteranceSamplesRef = useRef(0);
+  const silenceSamplesRef = useRef(0);
+  const speechStartedRef = useRef(false);
   const conversationRef = useRef<ChatTurn[]>([]);
   const activeRef = useRef(false);
   const mutedRef = useRef(false);
@@ -110,13 +132,12 @@ export default function App() {
     setMessages((current) => [...current, { id: Date.now() + Math.random(), speaker, text: cleanText }]);
   };
 
-  const startListening = () => {
-    if (!activeRef.current || mutedRef.current || busyRef.current || !recognitionRef.current) return;
-    try {
-      recognitionRef.current.start();
-    } catch {
-      // A recognition instance may still be transitioning from its prior turn.
-    }
+  const resetUtterance = () => {
+    utteranceChunksRef.current = [];
+    utteranceBytesRef.current = 0;
+    utteranceSamplesRef.current = 0;
+    silenceSamplesRef.current = 0;
+    speechStartedRef.current = false;
   };
 
   const speakAndResume = async (text: string) => {
@@ -137,40 +158,129 @@ export default function App() {
       audio.src = audioUrlRef.current;
       audio.onended = () => {
         busyRef.current = false;
-        if (activeRef.current && !mutedRef.current) window.setTimeout(startListening, 250);
+        if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+        audioUrlRef.current = null;
+        audio.removeAttribute("src");
       };
       audio.onerror = () => {
         busyRef.current = false;
         setErrorText("Azure Speech audio could not be played by the browser.");
-        if (activeRef.current && !mutedRef.current) window.setTimeout(startListening, 250);
+        if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
+        audioUrlRef.current = null;
+        audio.removeAttribute("src");
       };
       await audio.play();
     } catch (error) {
       busyRef.current = false;
       setErrorText(error instanceof Error ? error.message : "Azure Speech could not synthesize speech.");
-      if (activeRef.current && !mutedRef.current) window.setTimeout(startListening, 300);
     }
   };
 
-  const handleUserText = async (text: string) => {
-    const cleanText = text.trim();
-    if (!cleanText || busyRef.current || !activeRef.current) return;
+  const processUtterance = async (audio: Uint8Array) => {
+    if (!activeRef.current || mutedRef.current || busyRef.current) return;
     busyRef.current = true;
-    recognitionRef.current?.stop();
     setErrorText("");
-    addMessage("You", cleanText);
-    conversationRef.current = [...conversationRef.current, { role: "user", content: cleanText }];
 
     try {
+      const cleanText = await requestAzureTranscription(audio);
+      if (!activeRef.current) return;
+      if (!cleanText) {
+        busyRef.current = false;
+        return;
+      }
+      addMessage("You", cleanText);
+      conversationRef.current = [...conversationRef.current, { role: "user", content: cleanText }];
       const reply = await requestAssistantReply(conversationRef.current);
+      if (!activeRef.current) return;
       conversationRef.current = [...conversationRef.current, { role: "assistant", content: reply }];
       addMessage("Bajaj assistant", reply);
-      speakAndResume(reply);
+      await speakAndResume(reply);
     } catch (error) {
       busyRef.current = false;
-      setErrorText(error instanceof Error ? error.message : "Unable to get the assistant response.");
-      if (activeRef.current && !mutedRef.current) window.setTimeout(startListening, 300);
+      if (activeRef.current) {
+        setErrorText(error instanceof Error ? error.message : "Unable to process the voice response.");
+      }
     }
+  };
+
+  const startMicrophoneCapture = async (stream: MediaStream) => {
+    const audioContext = new AudioContext();
+    audioContextRef.current = audioContext;
+    await audioContext.resume();
+
+    const source = audioContext.createMediaStreamSource(stream);
+    const processor = audioContext.createScriptProcessor(4096, 1, 1);
+    const silentGain = audioContext.createGain();
+    silentGain.gain.value = 0;
+
+    processor.onaudioprocess = (event) => {
+      if (!activeRef.current || mutedRef.current || busyRef.current) {
+        resetUtterance();
+        return;
+      }
+
+      const samples = event.inputBuffer.getChannelData(0);
+      let sumSquares = 0;
+      for (let index = 0; index < samples.length; index += 1) {
+        sumSquares += samples[index] * samples[index];
+      }
+      const rms = Math.sqrt(sumSquares / samples.length);
+      const voiced = rms >= SPEECH_RMS_THRESHOLD;
+      if (!voiced && !speechStartedRef.current) return;
+
+      speechStartedRef.current = true;
+      const pcm = floatToPcm16(samples, audioContext.sampleRate);
+      if (pcm.length) {
+        utteranceChunksRef.current.push(pcm);
+        utteranceBytesRef.current += pcm.length;
+        utteranceSamplesRef.current += pcm.length / 2;
+      }
+      silenceSamplesRef.current = voiced ? 0 : silenceSamplesRef.current + pcm.length / 2;
+
+      if (
+        silenceSamplesRef.current >= SILENCE_DURATION_SAMPLES ||
+        utteranceSamplesRef.current >= MAX_UTTERANCE_SAMPLES
+      ) {
+        const totalBytes = utteranceBytesRef.current;
+        const utterance = new Uint8Array(totalBytes);
+        let offset = 0;
+        for (const chunk of utteranceChunksRef.current) {
+          utterance.set(chunk, offset);
+          offset += chunk.length;
+        }
+        resetUtterance();
+        if (utterance.length >= TARGET_SAMPLE_RATE * 2 * 0.25) {
+          void processUtterance(utterance);
+        }
+      }
+    };
+
+    source.connect(processor);
+    processor.connect(silentGain);
+    silentGain.connect(audioContext.destination);
+    microphoneStreamRef.current = stream;
+    audioSourceRef.current = source;
+    audioProcessorRef.current = processor;
+    silentGainRef.current = silentGain;
+  };
+
+  const stopMicrophoneCapture = () => {
+    if (audioProcessorRef.current) {
+      audioProcessorRef.current.onaudioprocess = null;
+      audioProcessorRef.current.disconnect();
+      audioProcessorRef.current = null;
+    }
+    audioSourceRef.current?.disconnect();
+    audioSourceRef.current = null;
+    silentGainRef.current?.disconnect();
+    silentGainRef.current = null;
+    microphoneStreamRef.current?.getTracks().forEach((track) => track.stop());
+    microphoneStreamRef.current = null;
+    if (audioContextRef.current && audioContextRef.current.state !== "closed") {
+      void audioContextRef.current.close();
+    }
+    audioContextRef.current = null;
+    resetUtterance();
   };
 
   const connect = async () => {
@@ -183,58 +293,26 @@ export default function App() {
     busyRef.current = true;
 
     try {
-      const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-      if (!Recognition) {
-        throw new Error("Voice recognition is not supported by this browser. Use current Chrome or Edge.");
-      }
       if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
         throw new Error("Microphone access requires localhost or a secure HTTPS connection.");
       }
 
       const microphoneStream = await requestMicrophone();
-      microphoneStream.getTracks().forEach((track) => track.stop());
-
-      const recognition = new Recognition();
-      recognition.lang = "hi-IN";
-      recognition.continuous = true;
-      recognition.interimResults = false;
-      recognition.onresult = (event) => {
-        for (let index = event.resultIndex; index < event.results.length; index += 1) {
-          const result = event.results[index][0];
-          if (event.results[index].isFinal) {
-            void handleUserText(result.transcript);
-          }
-        }
-      };
-      recognition.onerror = (event) => {
-        if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-          activeRef.current = false;
-          busyRef.current = false;
-          setSessionState("error");
-          setErrorText("Browser speech recognition permission was denied. Allow microphone and speech recognition access, then retry.");
-        } else if (event.error !== "aborted" && event.error !== "no-speech") {
-          setErrorText(`Browser speech recognition error: ${event.error}.`);
-        }
-      };
-      recognition.onend = () => {
-        if (activeRef.current && !mutedRef.current && !busyRef.current) {
-          window.setTimeout(startListening, 250);
-        }
-      };
-      recognitionRef.current = recognition;
+      microphoneStreamRef.current = microphoneStream;
       activeRef.current = true;
+      await startMicrophoneCapture(microphoneStream);
       setSessionState("starting-assistant");
 
       const greeting = await requestAssistantReply([]);
+      if (!activeRef.current) return;
       conversationRef.current = [{ role: "assistant", content: greeting }];
       addMessage("Bajaj assistant", greeting);
       setSessionState("connected");
-      speakAndResume(greeting);
+      void speakAndResume(greeting);
     } catch (error) {
       activeRef.current = false;
       busyRef.current = false;
-      recognitionRef.current?.abort();
-      recognitionRef.current = null;
+      stopMicrophoneCapture();
       setSessionState("error");
       setErrorText(error instanceof Error ? error.message : "Unable to start the voice session.");
     }
@@ -244,14 +322,15 @@ export default function App() {
     activeRef.current = false;
     mutedRef.current = false;
     busyRef.current = false;
-    recognitionRef.current?.abort();
-    recognitionRef.current = null;
-      if (audioRef.current) {
-        audioRef.current.pause();
-        audioRef.current.removeAttribute("src");
-      }
-      if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
-      audioUrlRef.current = null;
+    stopMicrophoneCapture();
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current.removeAttribute("src");
+    }
+    if (audioUrlRef.current) {
+      URL.revokeObjectURL(audioUrlRef.current);
+    }
+    audioUrlRef.current = null;
     setMuted(false);
     setSessionState("idle");
   };
@@ -260,13 +339,15 @@ export default function App() {
     const nextMuted = !muted;
     setMuted(nextMuted);
     mutedRef.current = nextMuted;
-    if (nextMuted) recognitionRef.current?.stop();
-    else startListening();
+    microphoneStreamRef.current?.getAudioTracks().forEach((track) => {
+      track.enabled = !nextMuted;
+    });
+    if (nextMuted) resetUtterance();
   };
 
   useEffect(() => () => {
     activeRef.current = false;
-    recognitionRef.current?.abort();
+    stopMicrophoneCapture();
     if (audioRef.current) {
       audioRef.current.pause();
       audioRef.current.removeAttribute("src");
@@ -328,7 +409,7 @@ export default function App() {
               </button>
             )}
           </div>
-          <p className="privacy-copy">Browser speech recognition sends text to Azure OpenAI. Assistant speech is generated by Azure Speech; service keys remain on the server.</p>
+          <p className="privacy-copy">Microphone audio is processed by Azure Speech; transcripts are sent to Azure OpenAI. Service keys stay on the server.</p>
         </section>
 
         <section className="transcript-card" aria-label="Conversation transcript">
