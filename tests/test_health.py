@@ -276,6 +276,51 @@ def test_unsupported_azure_speech_region_is_rejected() -> None:
         raise AssertionError("Unsupported standalone Speech region should fail validation")
 
 
+def test_azure_speech_custom_endpoint_replaces_region_requirement() -> None:
+    settings = Settings(
+        openai_api_key="azure-key",
+        azure_speech_key="speech-key",
+        azure_speech_endpoint=(
+            "https://speech-resource.cognitiveservices.azure.com"
+            "/tts/cognitiveservices/websocket/v1"
+        ),
+        azure_openai_endpoint="https://example.openai.azure.com/",
+        azure_openai_deployment="gpt-4o-mini",
+    )
+
+    settings.validate()
+
+    assert settings.azure_speech_endpoint == (
+        "wss://speech-resource.cognitiveservices.azure.com"
+    )
+
+
+def test_azure_speech_endpoint_loads_from_environment(monkeypatch) -> None:
+    monkeypatch.setenv(
+        "AZURE_SPEECH_ENDPOINT",
+        "https://speech-resource.cognitiveservices.azure.com/"
+        "tts/cognitiveservices/websocket/v1",
+    )
+    monkeypatch.setenv("AZURE_SPEECH_KEY", "speech-test-key")
+    monkeypatch.delenv("AZURE_SPEECH_REGION", raising=False)
+
+    settings = Settings.from_environment()
+
+    assert settings.azure_speech_endpoint == (
+        "wss://speech-resource.cognitiveservices.azure.com"
+    )
+    settings.validate()
+
+
+def test_azure_speech_endpoint_rejects_unexpected_url_paths() -> None:
+    try:
+        Settings(azure_speech_endpoint="https://speech.example.com/not-a-speech-path")
+    except ValueError as error:
+        assert "AZURE_SPEECH_ENDPOINT" in str(error)
+    else:
+        raise AssertionError("Unexpected Speech endpoint path should be rejected")
+
+
 def test_azure_speech_uses_pipecat_tts_and_region(monkeypatch) -> None:
     import app.speech as speech_module
 
@@ -362,6 +407,94 @@ def test_azure_speech_tts_authentication_error_returns_gateway_error(monkeypatch
 
     assert response.status_code == 502
     assert "Azure Speech rejected the request" in response.json()["detail"]
+
+
+def test_azure_speech_custom_endpoint_returns_mp3_content_type(monkeypatch) -> None:
+    import app.main as main_module
+
+    async def fake_synthesis(_text, _settings):
+        return b"mp3-audio"
+
+    monkeypatch.setattr(main_module, "synthesize_azure_speech", fake_synthesis)
+    with TestClient(create_app(Settings(
+        openai_api_key="test-azure-key",
+        azure_speech_key="speech-test-key",
+        azure_speech_endpoint="https://speech-resource.cognitiveservices.azure.com/",
+        azure_openai_endpoint="https://example.openai.azure.com/",
+        azure_openai_deployment="gpt-4o-mini",
+    ))) as client:
+        response = client.post("/api/speech", json={"text": "नमस्ते"})
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("audio/mpeg")
+    assert response.content == b"mp3-audio"
+
+
+def test_azure_speech_endpoint_tts_uses_sdk_and_mp3(monkeypatch) -> None:
+    import app.speech as speech_module
+
+    calls = {}
+
+    class FakeSpeechConfig:
+        def __init__(self, **kwargs) -> None:
+            calls["config"] = kwargs
+
+        @property
+        def speech_synthesis_voice_name(self):
+            return calls.get("voice")
+
+        @speech_synthesis_voice_name.setter
+        def speech_synthesis_voice_name(self, value):
+            calls["voice"] = value
+
+        def set_speech_synthesis_output_format(self, value) -> None:
+            calls["format"] = value
+
+    class FakeSpeechSynthesizer:
+        def __init__(self, **kwargs) -> None:
+            calls["synthesizer"] = kwargs
+
+        def speak_text_async(self, text):
+            calls["text"] = text
+            return SimpleNamespace(
+                get=lambda: SimpleNamespace(
+                    reason="completed",
+                    audio_data=b"mp3-audio",
+                )
+            )
+
+    monkeypatch.setattr(speech_module.speechsdk, "SpeechConfig", FakeSpeechConfig)
+    monkeypatch.setattr(
+        speech_module.speechsdk,
+        "SpeechSynthesizer",
+        FakeSpeechSynthesizer,
+    )
+    monkeypatch.setattr(
+        speech_module.speechsdk,
+        "ResultReason",
+        SimpleNamespace(SynthesizingAudioCompleted="completed"),
+    )
+    monkeypatch.setattr(
+        speech_module.speechsdk,
+        "SpeechSynthesisOutputFormat",
+        SimpleNamespace(Audio16Khz128KBitRateMonoMp3="mp3"),
+    )
+    settings = Settings(
+        azure_speech_key="speech-test-key",
+        azure_speech_endpoint="https://speech-resource.cognitiveservices.azure.com/",
+    )
+
+    audio = asyncio.run(speech_module.synthesize_azure_speech("नमस्ते", settings))
+
+    assert audio == b"mp3-audio"
+    assert calls["config"] == {
+        "subscription": "speech-test-key",
+        "endpoint": "wss://speech-resource.cognitiveservices.azure.com",
+    }
+    assert calls["voice"] == "hi-IN-SwaraNeural"
+    assert calls["format"] == "mp3"
+    assert calls["text"] == "नमस्ते"
+    assert calls["synthesizer"]["audio_config"] is None
 
 
 def test_azure_speech_transcription_uses_server_stt(monkeypatch) -> None:
@@ -524,3 +657,35 @@ def test_azure_speech_transcription_uses_pipecat_stt_and_region(monkeypatch) -> 
     assert calls["frame"].audio == b"\x00\x00" * 1600
     assert calls["frame"].sample_rate == 16000
     assert calls["frame"].num_channels == 1
+
+
+def test_azure_speech_stt_uses_custom_resource_endpoint(monkeypatch) -> None:
+    import app.speech as speech_module
+
+    calls = {}
+
+    class FakeAzureSTT:
+        class Settings:
+            def __init__(self, **kwargs) -> None:
+                self.__dict__.update(kwargs)
+
+        def __init__(self, **kwargs) -> None:
+            calls.update(kwargs)
+
+    monkeypatch.setattr(speech_module, "AzureSTTService", FakeAzureSTT)
+    settings = Settings(
+        azure_speech_key="speech-test-key",
+        azure_speech_region="ignored-region",
+        azure_speech_endpoint=(
+            "https://speech-resource.cognitiveservices.azure.com"
+            "/tts/cognitiveservices/websocket/v1"
+        ),
+    )
+
+    speech_module._create_azure_stt(settings)
+
+    assert calls["api_key"] == "speech-test-key"
+    assert calls["private_endpoint"] == (
+        "wss://speech-resource.cognitiveservices.azure.com"
+    )
+    assert "region" not in calls

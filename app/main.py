@@ -160,10 +160,11 @@ def create_app(settings: Settings = None) -> FastAPI:
 
     @app.post("/api/speech", tags=["voice"])
     async def speech(request: SpeechRequest) -> Response:
-        """Synthesize assistant speech through Pipecat's Azure Speech service."""
+        """Synthesize assistant speech through the configured Azure Speech service."""
         try:
             audio = await synthesize_azure_speech(request.text, active_settings)
-            return Response(content=audio, media_type="audio/wav")
+            media_type = "audio/mpeg" if active_settings.azure_speech_endpoint else "audio/wav"
+            return Response(content=audio, media_type=media_type)
         except Exception as error:
             if "401" in str(error) or "403" in str(error):
                 logger.error("Azure Speech TTS authentication failed (HTTP 401/403)")
