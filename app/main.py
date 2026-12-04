@@ -13,7 +13,7 @@ from pydantic import BaseModel, Field
 
 from app.config import Settings, get_settings
 from app.prompts import SYSTEM_PROMPT
-from app.speech import synthesize_smallest_speech
+from app.speech import synthesize_azure_speech
 
 
 class ChatMessage(BaseModel):
@@ -113,18 +113,16 @@ def create_app(settings: Settings = None) -> FastAPI:
 
     @app.post("/api/speech", tags=["voice"])
     async def speech(request: SpeechRequest) -> Response:
-        """Synthesize assistant speech through Pipecat's Smallest TTS service."""
+        """Synthesize assistant speech through Pipecat's Azure Speech service."""
         try:
-            audio = await synthesize_smallest_speech(request.text, active_settings)
+            audio = await synthesize_azure_speech(request.text, active_settings)
             return Response(content=audio, media_type="audio/wav")
         except Exception as error:
-            logger.exception("Smallest TTS request failed")
-            response_status = getattr(getattr(error, "response", None), "status_code", None)
-            response_status = response_status or getattr(error, "status_code", None)
-            if response_status in (401, 403) or "403" in str(error) or "401" in str(error):
-                detail = "Smallest AI rejected the TTS request. Check the Smallest API key, enabled model, and voice permissions."
+            logger.exception("Azure Speech TTS request failed")
+            if "401" in str(error) or "403" in str(error):
+                detail = "Azure Speech rejected the request. Check AZURE_SPEECH_KEY and AZURE_SPEECH_REGION."
             else:
-                detail = "Smallest TTS could not generate audio. Check the backend log for provider details."
+                detail = "Azure Speech could not generate audio. Check the backend log and verify the speech resource region and voice."
             raise HTTPException(status_code=502, detail=detail) from None
 
     frontend_dist = Path(__file__).resolve().parent.parent / "frontend" / "dist"

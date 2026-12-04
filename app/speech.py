@@ -1,4 +1,4 @@
-"""Smallest AI text-to-speech through Pipecat's official service."""
+"""Azure Speech text-to-speech through Pipecat's official service."""
 
 import asyncio
 import io
@@ -9,7 +9,7 @@ from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineParams, PipelineTask
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
-from pipecat.services.smallest.tts import SmallestTTSService
+from pipecat.services.azure.tts import AzureTTSService
 from pipecat.transcriptions.language import Language
 
 from app.config import Settings
@@ -19,7 +19,7 @@ class AudioCollector(FrameProcessor):
     """Collect generated PCM frames from the Pipecat TTS pipeline."""
 
     def __init__(self) -> None:
-        super().__init__(name="SmallestAudioCollector")
+        super().__init__(name="AzureSpeechAudioCollector")
         self.audio = bytearray()
         self.errors: list[str] = []
 
@@ -33,14 +33,14 @@ class AudioCollector(FrameProcessor):
         await self.push_frame(frame, direction)
 
 
-async def synthesize_smallest_speech(text: str, settings: Settings) -> bytes:
-    """Run one isolated Pipecat + Smallest TTS pipeline and return WAV bytes."""
-    tts = SmallestTTSService(
-        api_key=settings.smallest_api_key,
-        settings=SmallestTTSService.Settings(
-            model=settings.smallest_tts_model,
-            voice=settings.smallest_tts_voice,
-            language=Language.HI,
+async def synthesize_azure_speech(text: str, settings: Settings) -> bytes:
+    """Run one isolated Pipecat + Azure TTS pipeline and return WAV bytes."""
+    tts = AzureTTSService(
+        api_key=settings.azure_speech_key,
+        region=settings.azure_speech_region,
+        settings=AzureTTSService.Settings(
+            voice=settings.azure_speech_voice,
+            language=Language.HI_IN,
         ),
     )
     collector = AudioCollector()
@@ -70,7 +70,7 @@ async def synthesize_smallest_speech(text: str, settings: Settings) -> bytes:
         await asyncio.wait_for(runner_task, timeout=40)
     except Exception:
         if not runner_task.done():
-            await task.cancel(reason="Smallest TTS request failed")
+            await task.cancel(reason="Azure Speech TTS request failed")
             try:
                 await asyncio.wait_for(runner_task, timeout=5)
             except Exception:
@@ -80,7 +80,7 @@ async def synthesize_smallest_speech(text: str, settings: Settings) -> bytes:
     if collector.errors:
         raise RuntimeError(collector.errors[0])
     if not collector.audio:
-        raise RuntimeError("Smallest TTS returned no audio frames")
+        raise RuntimeError("Azure Speech TTS returned no audio frames")
 
     wav_buffer = io.BytesIO()
     with wave.open(wav_buffer, "wb") as audio_file:
