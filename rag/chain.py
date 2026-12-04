@@ -1,77 +1,93 @@
-import os
+"""Question classification and grounded answers from the loan knowledge base."""
 
-from openai import OpenAI
-from dotenv import load_dotenv
+from openai import AsyncAzureOpenAI
 
 from rag.retriever import retrieve_context
 
-
-load_dotenv()
-
-client = AzureOpenAI(
-    api_key=os.getenv("OPENAI_API_KEY"),
-    azure_endpoint=os.getenv("AZURE_OPENAI_ENDPOINT"),
-)
-
-LLM_MODEL = os.getenv("AZURE_OPENAI_DEPLOYMENT")
+NO_SUPPORTED_ANSWER = "NO_SUPPORTED_ANSWER"
 
 
-def answer_question(question: str) -> str:
-
-    # Retrieve relevant context from FAISS
-    results = retrieve_context(question, top_k=3)
-
-    if not results:
-        return "Sorry, I don't have that information available."
-
-    context = "\n\n".join(
-        result["text"] for result in results
-    )
-
-    # Generate answer using OpenAI
-    response = client.chat.completions.create(
-        model=LLM_MODEL,
+async def classify_customer_message(
+    client: AsyncAzureOpenAI,
+    deployment: str,
+    message: str,
+) -> str | None:
+    """Return an English search query for questions, or None for conversational turns."""
+    result = await client.chat.completions.create(
+        model=deployment,
         messages=[
             {
                 "role": "system",
-                "content": """
-                You are a personal loan voicebot.
+                "content": (
+                    "Classify the customer's latest voice message. Return exactly "
+                    "CONVERSATION for greetings, thanks, yes/no, refusals, interest "
+                    "or disinterest statements, callback requests, and call endings. "
+                    "For any request for information, explanation, or facts, return "
+                    "QUESTION: followed by a concise English translation of the "
+                    "question. Do not answer the question. If ambiguous, use QUESTION."
+                ),
+            },
+            {"role": "user", "content": message},
+        ],
+        temperature=0,
+        max_tokens=80,
+    )
+    classification = result.choices[0].message.content
+    if not classification:
+        raise RuntimeError("Question classification returned an empty response")
 
-                Answer customer questions using only the
-                information provided in the retrieved context.
+    classification = classification.strip()
+    if classification.casefold() == "conversation":
+        return None
+    if classification.upper().startswith("QUESTION:"):
+        search_query = classification[len("QUESTION:"):].strip()
+        if search_query:
+            return search_query
+    raise RuntimeError("Question classification returned an invalid response")
 
-                Rules:
-                1. Do not invent loan-related information.
-                2. If the answer is not in the context,
-                   say that you don't have that information.
-                3. Keep answers short and conversational.
-                4. Respond in the same language as the customer.
-                5. Support Hindi, English and Hinglish.
-                """
+
+async def answer_question(
+    client: AsyncAzureOpenAI,
+    deployment: str,
+    question: str,
+    search_query: str,
+) -> str | None:
+    """Answer only when the retrieved knowledge-base context supports an answer."""
+    results = retrieve_context(search_query, top_k=3)
+    if not results or results[0]["score"] <= 0:
+        return None
+
+    context = "\n\n".join(result["text"] for result in results)
+    result = await client.chat.completions.create(
+        model=deployment,
+        messages=[
+            {
+                "role": "system",
+                "content": (
+                    "You are a personal-loan information assistant. Answer the "
+                    "customer's question using only facts explicitly stated in the "
+                    "retrieved context. If the context does not contain enough "
+                    "information to answer, return exactly "
+                    f"{NO_SUPPORTED_ANSWER}. Never infer rates, approval, eligibility "
+                    "or other facts. Answer briefly in the same language as the "
+                    "customer. Do not use markdown."
+                ),
             },
             {
                 "role": "user",
-                "content": f"""
-                Retrieved Context:
-                {context}
-
-                Customer Question:
-                {question}
-
-                Answer:
-                """
-            }
+                "content": (
+                    f"Retrieved knowledge-base context:\n{context}\n\n"
+                    f"Customer question:\n{question}"
+                ),
+            },
         ],
-        temperature=0.2
+        temperature=0,
+        max_tokens=160,
     )
-
-    return response.choices[0].message.content or ""
-
-
-if __name__ == "__main__":
-
-    question = "Personal loan ke liye kaunse documents chahiye?"
-
-    answer = answer_question(question)
-
-    print("\nBot:", answer)
+    answer = result.choices[0].message.content
+    if not answer or not answer.strip():
+        raise RuntimeError("Knowledge-base answer generation returned an empty response")
+    answer = answer.strip()
+    if answer == NO_SUPPORTED_ANSWER:
+        return None
+    return answer

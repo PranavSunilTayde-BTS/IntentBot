@@ -59,9 +59,161 @@ def test_azure_chat_uses_configured_deployment(monkeypatch) -> None:
         response = client.post("/api/chat", json={"messages": []})
 
     assert response.status_code == 200
-    assert response.json() == {"reply": "Namaste!"}
+    assert response.json() == {
+        "reply": "Namaste!",
+        "out_of_context_count": 0,
+        "end_call": False,
+    }
     assert calls[0]["model"] == "gpt-4o-mini"
     assert calls[0]["messages"][0]["role"] == "system"
+
+
+def test_unsupported_questions_are_answered_three_times_then_end_call(monkeypatch) -> None:
+    import app.main as main_module
+
+    class FakeAzureClient:
+        def __init__(self, **_kwargs) -> None:
+            self.chat = SimpleNamespace(completions=self)
+
+        async def close(self) -> None:
+            return None
+
+    async def classify(_client, _deployment, _message):
+        return "translated customer question"
+
+    async def no_kb_answer(_client, _deployment, _question, _search_query):
+        return None
+
+    monkeypatch.setattr(main_module, "AsyncAzureOpenAI", FakeAzureClient)
+    monkeypatch.setattr(main_module, "classify_customer_message", classify)
+    monkeypatch.setattr(main_module, "answer_question", no_kb_answer)
+
+    settings = Settings(
+        openai_api_key="test-azure-key",
+        azure_speech_key="speech-test-key",
+        azure_speech_region="eastus",
+        azure_openai_endpoint="https://example.openai.azure.com/",
+        azure_openai_deployment="gpt-4o-mini",
+    )
+    with TestClient(create_app(settings)) as client:
+        count = 0
+        for expected_count in range(1, 4):
+            response = client.post(
+                "/api/chat",
+                json={
+                    "messages": [{"role": "user", "content": "Unsupported question"}],
+                    "out_of_context_count": count,
+                },
+            )
+            assert response.status_code == 200
+            assert response.json() == {
+                "reply": "Sorry, I don't have that information available.",
+                "out_of_context_count": expected_count,
+                "end_call": False,
+            }
+            count = response.json()["out_of_context_count"]
+
+        final_response = client.post(
+            "/api/chat",
+            json={
+                "messages": [{"role": "user", "content": "One more unsupported question"}],
+                "out_of_context_count": count,
+            },
+        )
+
+    assert final_response.status_code == 200
+    assert final_response.json()["out_of_context_count"] == 4
+    assert final_response.json()["end_call"] is True
+    assert "Goodbye." in final_response.json()["reply"]
+
+
+def test_supported_customer_question_is_answered_by_rag(monkeypatch) -> None:
+    import app.main as main_module
+
+    class FakeAzureClient:
+        def __init__(self, **_kwargs) -> None:
+            self.chat = SimpleNamespace(completions=self)
+
+        async def close(self) -> None:
+            return None
+
+    async def classify_question(_client, _deployment, _message):
+        return "What documents are required for a personal loan?"
+
+    async def rag_answer(_client, _deployment, _question, _search_query):
+        return "Common documents include PAN Card and Aadhaar Card."
+
+    monkeypatch.setattr(main_module, "AsyncAzureOpenAI", FakeAzureClient)
+    monkeypatch.setattr(main_module, "classify_customer_message", classify_question)
+    monkeypatch.setattr(main_module, "answer_question", rag_answer)
+    settings = Settings(
+        openai_api_key="test-azure-key",
+        azure_speech_key="speech-test-key",
+        azure_speech_region="eastus",
+        azure_openai_endpoint="https://example.openai.azure.com/",
+        azure_openai_deployment="gpt-4o-mini",
+    )
+
+    with TestClient(create_app(settings)) as client:
+        response = client.post(
+            "/api/chat",
+            json={
+                "messages": [
+                    {"role": "user", "content": "Personal loan ke liye kaunse documents chahiye?"}
+                ],
+                "out_of_context_count": 1,
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "reply": "Common documents include PAN Card and Aadhaar Card.",
+        "out_of_context_count": 1,
+        "end_call": False,
+    }
+
+
+def test_conversational_message_keeps_out_of_context_count(monkeypatch) -> None:
+    import app.main as main_module
+
+    class FakeAzureClient:
+        def __init__(self, **_kwargs) -> None:
+            self.chat = SimpleNamespace(completions=self)
+
+        async def create(self, **_kwargs):
+            return SimpleNamespace(
+                choices=[SimpleNamespace(message=SimpleNamespace(content="I understand."))]
+            )
+
+        async def close(self) -> None:
+            return None
+
+    async def classify_conversation(_client, _deployment, _message):
+        return None
+
+    monkeypatch.setattr(main_module, "AsyncAzureOpenAI", FakeAzureClient)
+    monkeypatch.setattr(main_module, "classify_customer_message", classify_conversation)
+    settings = Settings(
+        openai_api_key="test-azure-key",
+        azure_speech_key="speech-test-key",
+        azure_speech_region="eastus",
+        azure_openai_endpoint="https://example.openai.azure.com/",
+        azure_openai_deployment="gpt-4o-mini",
+    )
+
+    with TestClient(create_app(settings)) as client:
+        response = client.post(
+            "/api/chat",
+            json={
+                "messages": [{"role": "user", "content": "No, thank you."}],
+                "out_of_context_count": 2,
+            },
+        )
+
+    assert response.status_code == 200
+    assert response.json()["reply"] == "I understand."
+    assert response.json()["out_of_context_count"] == 2
+    assert response.json()["end_call"] is False
 
 
 def test_assistant_prompt_allows_only_one_respectful_follow_up_after_mild_no() -> None:
@@ -192,6 +344,26 @@ def test_azure_speech_uses_pipecat_tts_and_region(monkeypatch) -> None:
         assert wav_file.getnchannels() == 1
 
 
+def test_azure_speech_tts_authentication_error_returns_gateway_error(monkeypatch) -> None:
+    import app.main as main_module
+
+    async def fail_synthesis(_text, _settings):
+        raise RuntimeError("Authentication error (401)")
+
+    monkeypatch.setattr(main_module, "synthesize_azure_speech", fail_synthesis)
+    with TestClient(create_app(Settings(
+        openai_api_key="test-azure-key",
+        azure_speech_key="speech-test-key",
+        azure_speech_region="eastus",
+        azure_openai_endpoint="https://example.openai.azure.com/",
+        azure_openai_deployment="gpt-4o-mini",
+    ))) as client:
+        response = client.post("/api/speech", json={"text": "Namaste"})
+
+    assert response.status_code == 502
+    assert "Azure Speech rejected the request" in response.json()["detail"]
+
+
 def test_azure_speech_transcription_uses_server_stt(monkeypatch) -> None:
     import app.main as main_module
 
@@ -220,6 +392,30 @@ def test_azure_speech_transcription_uses_server_stt(monkeypatch) -> None:
     assert response.json() == {"text": "Namaste"}
     assert calls["audio"] == b"\x00\x00" * 1600
     assert calls["settings"].azure_speech_region == "eastus"
+
+
+def test_azure_speech_stt_authentication_error_returns_gateway_error(monkeypatch) -> None:
+    import app.main as main_module
+
+    async def fail_transcription(_audio, _settings):
+        raise RuntimeError("Authentication error (401)")
+
+    monkeypatch.setattr(main_module, "transcribe_azure_speech", fail_transcription)
+    with TestClient(create_app(Settings(
+        openai_api_key="test-azure-key",
+        azure_speech_key="speech-test-key",
+        azure_speech_region="eastus",
+        azure_openai_endpoint="https://example.openai.azure.com/",
+        azure_openai_deployment="gpt-4o-mini",
+    ))) as client:
+        response = client.post(
+            "/api/transcribe",
+            content=b"\x00\x00" * 1600,
+            headers={"Content-Type": "application/octet-stream"},
+        )
+
+    assert response.status_code == 502
+    assert "Azure Speech rejected the request" in response.json()["detail"]
 
 
 def test_azure_speech_transcription_rejects_invalid_audio_payloads() -> None:
