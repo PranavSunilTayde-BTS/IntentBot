@@ -11,6 +11,9 @@ from dotenv import load_dotenv
 @dataclass(frozen=True)
 class Settings:
     openai_api_key: Optional[str] = None
+    smallest_api_key: Optional[str] = None
+    smallest_tts_model: str = "lightning-v3.1"
+    smallest_tts_voice: str = "meher"
     azure_openai_endpoint: Optional[str] = None
     azure_openai_api_key: Optional[str] = None
     azure_openai_deployment: Optional[str] = None
@@ -39,6 +42,9 @@ class Settings:
 
         return cls(
             openai_api_key=optional_env("OPENAI_API_KEY"),
+            smallest_api_key=optional_env("SMALLEST_API_KEY"),
+            smallest_tts_model=os.getenv("SMALLEST_TTS_MODEL", "lightning-v3.1"),
+            smallest_tts_voice=os.getenv("SMALLEST_TTS_VOICE", "meher"),
             azure_openai_endpoint=optional_env("AZURE_OPENAI_ENDPOINT"),
             azure_openai_api_key=azure_api_key,
             azure_openai_deployment=optional_env("AZURE_OPENAI_DEPLOYMENT"),
@@ -57,6 +63,8 @@ class Settings:
             missing.append("AZURE_OPENAI_API_KEY or OPENAI_API_KEY")
         if not self.azure_openai_deployment:
             missing.append("AZURE_OPENAI_DEPLOYMENT")
+        if not self.smallest_api_key:
+            missing.append("SMALLEST_API_KEY")
         if missing:
             raise RuntimeError("Missing required environment variables: " + ", ".join(missing))
 
