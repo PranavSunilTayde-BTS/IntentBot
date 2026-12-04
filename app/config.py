@@ -7,6 +7,8 @@ from typing import Optional, Tuple
 
 from dotenv import load_dotenv
 
+UNSUPPORTED_AZURE_SPEECH_REGIONS = {"southindia", "spaincentral"}
+
 
 @dataclass(frozen=True)
 class Settings:
@@ -69,6 +71,13 @@ class Settings:
             missing.append("AZURE_SPEECH_REGION")
         if missing:
             raise RuntimeError("Missing required environment variables: " + ", ".join(missing))
+        if self.azure_speech_region and self.azure_speech_region.casefold() in UNSUPPORTED_AZURE_SPEECH_REGIONS:
+            raise RuntimeError(
+                f"Azure Speech does not support standalone Speech processing in region "
+                f"'{self.azure_speech_region}'. Create a standalone Azure Speech resource "
+                "in a supported region, then set AZURE_SPEECH_KEY and AZURE_SPEECH_REGION "
+                "to that resource's matching credentials."
+            )
 
 
 @lru_cache(maxsize=1)

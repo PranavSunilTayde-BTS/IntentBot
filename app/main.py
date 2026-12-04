@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Literal, Optional
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
@@ -13,7 +13,9 @@ from pydantic import BaseModel, Field
 
 from app.config import Settings, get_settings
 from app.prompts import SYSTEM_PROMPT
-from app.speech import synthesize_azure_speech
+from app.speech import synthesize_azure_speech, transcribe_azure_speech
+
+MAX_AUDIO_BYTES = 1_000_000
 
 
 class ChatMessage(BaseModel):
@@ -31,6 +33,10 @@ class ChatResponse(BaseModel):
 
 class SpeechRequest(BaseModel):
     text: str = Field(min_length=1, max_length=1200)
+
+
+class TranscriptionResponse(BaseModel):
+    text: str
 
 
 def create_app(settings: Settings = None) -> FastAPI:
@@ -123,6 +129,41 @@ def create_app(settings: Settings = None) -> FastAPI:
                 detail = "Azure Speech rejected the request. Check AZURE_SPEECH_KEY and AZURE_SPEECH_REGION."
             else:
                 detail = "Azure Speech could not generate audio. Check the backend log and verify the speech resource region and voice."
+            raise HTTPException(status_code=502, detail=detail) from None
+
+    @app.post("/api/transcribe", response_model=TranscriptionResponse, tags=["voice"])
+    async def transcribe(request: Request) -> TranscriptionResponse:
+        """Transcribe mono 16 kHz signed 16-bit PCM through Azure Speech."""
+        if request.headers.get("content-type", "").split(";", 1)[0].strip() != "application/octet-stream":
+            raise HTTPException(status_code=415, detail="Audio must use application/octet-stream content type")
+
+        content_length = request.headers.get("content-length")
+        if content_length:
+            try:
+                if int(content_length) > MAX_AUDIO_BYTES:
+                    raise HTTPException(status_code=413, detail="Audio exceeds the 1 MB limit")
+            except ValueError as error:
+                raise HTTPException(status_code=400, detail="Invalid Content-Length header") from error
+
+        audio = bytearray()
+        async for chunk in request.stream():
+            audio.extend(chunk)
+            if len(audio) > MAX_AUDIO_BYTES:
+                raise HTTPException(status_code=413, detail="Audio exceeds the 1 MB limit")
+        if not audio:
+            raise HTTPException(status_code=400, detail="Audio body is empty")
+        if len(audio) % 2:
+            raise HTTPException(status_code=400, detail="Audio must contain complete 16-bit PCM samples")
+
+        try:
+            text = await transcribe_azure_speech(bytes(audio), active_settings)
+            return TranscriptionResponse(text=text)
+        except Exception as error:
+            logger.exception("Azure Speech STT request failed")
+            if "401" in str(error) or "403" in str(error):
+                detail = "Azure Speech rejected the request. Check AZURE_SPEECH_KEY and AZURE_SPEECH_REGION."
+            else:
+                detail = "Azure Speech could not transcribe audio. Check the backend log and verify the speech resource region."
             raise HTTPException(status_code=502, detail=detail) from None
 
     frontend_dist = Path(__file__).resolve().parent.parent / "frontend" / "dist"
