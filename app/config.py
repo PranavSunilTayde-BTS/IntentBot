@@ -4,10 +4,36 @@ import os
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import Optional, Tuple
+from urllib.parse import urlsplit, urlunsplit
 
 from dotenv import load_dotenv
 
 UNSUPPORTED_AZURE_SPEECH_REGIONS = {"southindia", "spaincentral"}
+AZURE_SPEECH_TTS_PATH = "/tts/cognitiveservices/websocket/v1"
+
+
+def normalize_azure_speech_endpoint(endpoint: Optional[str]) -> Optional[str]:
+    """Return the resource base endpoint accepted by the Azure Speech SDK."""
+    if not endpoint:
+        return None
+
+    parsed = urlsplit(endpoint.strip())
+    allowed_paths = {"", "/", AZURE_SPEECH_TTS_PATH, f"{AZURE_SPEECH_TTS_PATH}/"}
+    if (
+        parsed.scheme != "https"
+        or not parsed.netloc
+        or parsed.username
+        or parsed.password
+        or parsed.query
+        or parsed.fragment
+        or parsed.path not in allowed_paths
+    ):
+        raise ValueError(
+            "AZURE_SPEECH_ENDPOINT must be the HTTPS resource endpoint from Azure "
+            "Portal, optionally including the standard TTS WebSocket path. The app "
+            "converts it to the WebSocket base endpoint required by Speech SDK."
+        )
+    return urlunsplit(("wss", parsed.netloc, "", "", ""))
 
 
 @dataclass(frozen=True)
@@ -15,6 +41,7 @@ class Settings:
     openai_api_key: Optional[str] = None
     azure_speech_key: Optional[str] = None
     azure_speech_region: Optional[str] = None
+    azure_speech_endpoint: Optional[str] = None
     azure_speech_voice: str = "hi-IN-SwaraNeural"
     azure_openai_endpoint: Optional[str] = None
     azure_openai_api_key: Optional[str] = None
@@ -29,6 +56,12 @@ class Settings:
     def __post_init__(self) -> None:
         if not self.azure_openai_api_key and self.openai_api_key:
             object.__setattr__(self, "azure_openai_api_key", self.openai_api_key)
+        if self.azure_speech_endpoint:
+            object.__setattr__(
+                self,
+                "azure_speech_endpoint",
+                normalize_azure_speech_endpoint(self.azure_speech_endpoint),
+            )
 
     @classmethod
     def from_environment(cls) -> "Settings":
@@ -46,6 +79,7 @@ class Settings:
             openai_api_key=optional_env("OPENAI_API_KEY"),
             azure_speech_key=optional_env("AZURE_SPEECH_KEY"),
             azure_speech_region=optional_env("AZURE_SPEECH_REGION"),
+            azure_speech_endpoint=optional_env("AZURE_SPEECH_ENDPOINT"),
             azure_speech_voice=os.getenv("AZURE_SPEECH_VOICE", "hi-IN-SwaraNeural"),
             azure_openai_endpoint=optional_env("AZURE_OPENAI_ENDPOINT"),
             azure_openai_api_key=azure_api_key,
@@ -67,11 +101,15 @@ class Settings:
             missing.append("AZURE_OPENAI_DEPLOYMENT")
         if not self.azure_speech_key:
             missing.append("AZURE_SPEECH_KEY")
-        if not self.azure_speech_region:
+        if not self.azure_speech_region and not self.azure_speech_endpoint:
             missing.append("AZURE_SPEECH_REGION")
         if missing:
             raise RuntimeError("Missing required environment variables: " + ", ".join(missing))
-        if self.azure_speech_region and self.azure_speech_region.casefold() in UNSUPPORTED_AZURE_SPEECH_REGIONS:
+        if (
+            not self.azure_speech_endpoint
+            and self.azure_speech_region
+            and self.azure_speech_region.casefold() in UNSUPPORTED_AZURE_SPEECH_REGIONS
+        ):
             raise RuntimeError(
                 f"Azure Speech does not support standalone Speech processing in region "
                 f"'{self.azure_speech_region}'. Create a standalone Azure Speech resource "

@@ -4,6 +4,7 @@ import asyncio
 import io
 import wave
 
+import azure.cognitiveservices.speech as speechsdk
 from pipecat.frames.frames import (
     EndFrame,
     ErrorFrame,
@@ -62,17 +63,25 @@ class TranscriptionCollector(FrameProcessor):
         await self.push_frame(frame, direction)
 
 
+def _create_azure_stt(settings: Settings) -> AzureSTTService:
+    stt_options: dict[str, object] = {
+        "api_key": settings.azure_speech_key,
+        "sample_rate": 16000,
+        "settings": AzureSTTService.Settings(language=Language.HI_IN),
+    }
+    if settings.azure_speech_endpoint:
+        stt_options["private_endpoint"] = settings.azure_speech_endpoint
+    else:
+        stt_options["region"] = settings.azure_speech_region
+    return AzureSTTService(**stt_options)
+
+
 async def transcribe_azure_speech(audio: bytes, settings: Settings) -> str:
     """Transcribe one mono, 16 kHz, signed 16-bit PCM utterance with Azure Speech."""
     if not audio or len(audio) % 2:
         raise ValueError("Audio must contain non-empty, 16-bit PCM samples")
 
-    stt = AzureSTTService(
-        api_key=settings.azure_speech_key,
-        region=settings.azure_speech_region,
-        sample_rate=16000,
-        settings=AzureSTTService.Settings(language=Language.HI_IN),
-    )
+    stt = _create_azure_stt(settings)
     collector = TranscriptionCollector()
     pipeline = Pipeline([stt, collector])
     task = PipelineTask(
@@ -123,6 +132,35 @@ async def transcribe_azure_speech(audio: bytes, settings: Settings) -> str:
 
 
 async def synthesize_azure_speech(text: str, settings: Settings) -> bytes:
+    """Synthesize speech using the configured Azure Speech resource."""
+    if settings.azure_speech_endpoint:
+        return await asyncio.to_thread(_synthesize_with_endpoint, text, settings)
+
+    return await _synthesize_with_pipecat(text, settings)
+
+
+def _synthesize_with_endpoint(text: str, settings: Settings) -> bytes:
+    speech_config = speechsdk.SpeechConfig(
+        subscription=settings.azure_speech_key,
+        endpoint=settings.azure_speech_endpoint,
+    )
+    speech_config.speech_synthesis_voice_name = settings.azure_speech_voice
+    speech_config.set_speech_synthesis_output_format(
+        speechsdk.SpeechSynthesisOutputFormat.Audio16Khz128KBitRateMonoMp3
+    )
+    synthesizer = speechsdk.SpeechSynthesizer(
+        speech_config=speech_config,
+        audio_config=None,
+    )
+    result = synthesizer.speak_text_async(text).get()
+    if result.reason == speechsdk.ResultReason.SynthesizingAudioCompleted:
+        return result.audio_data
+
+    details = result.cancellation_details.error_details
+    raise RuntimeError(f"Azure Speech TTS synthesis failed: {details or 'request canceled'}")
+
+
+async def _synthesize_with_pipecat(text: str, settings: Settings) -> bytes:
     """Run one isolated Pipecat + Azure TTS pipeline and return WAV bytes."""
     tts = AzureTTSService(
         api_key=settings.azure_speech_key,

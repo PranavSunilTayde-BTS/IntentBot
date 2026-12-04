@@ -14,7 +14,7 @@ A browser voice assistant with a FastAPI Azure OpenAI chat endpoint, Azure Speec
 
 ## Local development
 
-1. Copy `.env.example` to `.env`. Set `OPENAI_API_KEY` (or `AZURE_OPENAI_API_KEY`) for Azure OpenAI chat. Set `AZURE_SPEECH_KEY` and `AZURE_SPEECH_REGION` to the matching key and region of a standalone Azure Speech resource supported by the Speech SDK. For example, `centralindia` and `eastus` support core speech features; `southindia` and `spaincentral` aren't supported for standalone Speech processing. Azure Speech credentials are separate from the Azure OpenAI resource credentials. Never commit `.env`.
+1. Copy `.env.example` to `.env`. Set `OPENAI_API_KEY` (or `AZURE_OPENAI_API_KEY`) for Azure OpenAI chat. For Azure Speech, set `AZURE_SPEECH_KEY` and either the matching `AZURE_SPEECH_REGION` or `AZURE_SPEECH_ENDPOINT` from the same Speech resource. Prefer the resource base URL shown in Azure Portal, such as `https://<resource-name>.cognitiveservices.azure.com/`; the app also accepts the standard `/tts/cognitiveservices/websocket/v1` suffix and normalizes it to the `wss://` base endpoint required by the Speech SDK. With a custom endpoint, the app uses the Azure Speech SDK for MP3 TTS and the Pipecat Azure STT service configured against that resource endpoint. Without a custom endpoint, the existing region-based Pipecat TTS/STT configuration is used. Azure Speech credentials are separate from Azure OpenAI credentials. Never commit `.env`.
 2. Install Python dependencies from `requirements.txt` (use Python 3.10+).
 3. Start the backend with `uvicorn app.main:app --reload --host 127.0.0.1 --port 8000`.
 4. In another terminal, run `npm install` and `npm run dev` from `frontend/`, then open `http://127.0.0.1:5173`.
