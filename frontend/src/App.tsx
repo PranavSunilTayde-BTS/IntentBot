@@ -1,4 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import {
+  useEffect,
+  useRef,
+  useState,
+  type MutableRefObject,
+} from "react";
 import { Headphones, LoaderCircle, Mic, MicOff, Phone, ShieldCheck, Sparkles, Volume2 } from "lucide-react";
 
 type SessionState = "idle" | "requesting-mic" | "connecting" | "starting-assistant" | "connected" | "disconnecting" | "ended" | "error";
@@ -6,7 +11,7 @@ type Speaker = "You" | "Bajaj assistant";
 type ChatRole = "user" | "assistant";
 type Message = { id: number; speaker: Speaker; text: string };
 type ChatTurn = { role: ChatRole; content: string };
-type AssistantReply = { reply: string; out_of_context_count: number; end_call: boolean };
+type AssistantReply = { reply: string; end_call: boolean };
 const TARGET_SAMPLE_RATE = 16000;
 const SPEECH_RMS_THRESHOLD = 0.012;
 const SILENCE_DURATION_SAMPLES = TARGET_SAMPLE_RATE * 0.8;
@@ -50,19 +55,17 @@ function requestMicrophone(): Promise<MediaStream> {
 
 async function requestAssistantReply(
   messages: ChatTurn[],
-  outOfContextCount = 0,
 ): Promise<AssistantReply> {
   const response = await fetch("/api/chat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ messages, out_of_context_count: outOfContextCount }),
+    body: JSON.stringify({ messages}),
   });
   const result = (await response.json()) as Partial<AssistantReply> & { detail?: string };
   if (!response.ok) throw new Error(result.detail || "The Azure OpenAI request failed.");
   if (!result.reply) throw new Error("Azure OpenAI returned an empty reply.");
   return {
     reply: result.reply,
-    out_of_context_count: result.out_of_context_count ?? outOfContextCount,
     end_call: result.end_call ?? false,
   };
 }
@@ -78,19 +81,6 @@ async function requestAzureTranscription(audio: Uint8Array): Promise<string> {
   const result = (await response.json()) as { text?: string; detail?: string };
   if (!response.ok) throw new Error(result.detail || "Azure Speech could not transcribe audio.");
   return result.text?.trim() || "";
-}
-
-async function requestAzureSpeech(text: string): Promise<Blob> {
-  const response = await fetch("/api/speech", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text }),
-  });
-  if (!response.ok) {
-    const result = (await response.json()) as { detail?: string };
-    throw new Error(result.detail || "Azure Speech could not synthesize speech.");
-  }
-  return response.blob();
 }
 
 function floatToPcm16(samples: Float32Array, sampleRate: number): Uint8Array {
@@ -112,6 +102,122 @@ function floatToPcm16(samples: Float32Array, sampleRate: number): Uint8Array {
   }
   return output;
 }
+const TTS_SAMPLE_RATE = 24000;
+
+function createTtsSocket(
+  socketRef: React.MutableRefObject<WebSocket | null>,
+  readyRef: React.MutableRefObject<Promise<void> | null>,
+  playbackContextRef: React.MutableRefObject<AudioContext | null>,
+  nextPlayTimeRef: React.MutableRefObject<number>,
+  pendingSpeechRef: React.MutableRefObject<{
+    resolve: () => void;
+    reject: (error: Error) => void;
+  } | null>,
+): Promise<void> {
+
+  if (socketRef.current?.readyState === WebSocket.OPEN && readyRef.current) {
+    return readyRef.current;
+  }
+
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const socket = new WebSocket(
+    protocol + "//" + window.location.host + "/ws/tts"
+  );
+
+  socket.binaryType = "arraybuffer";
+  socketRef.current = socket;
+
+  const readyPromise = new Promise<void>((resolve, reject) => {
+
+    socket.onmessage = (event: MessageEvent) => {
+
+      if (event.data instanceof ArrayBuffer) {
+        const context = playbackContextRef.current;
+
+        if (!context) return;
+
+        // Azure sends mono, signed 16-bit PCM.
+        const sampleCount = Math.floor(event.data.byteLength / 2);
+        const view = new DataView(event.data);
+        const samples = new Float32Array(sampleCount);
+
+        for (let i = 0; i < sampleCount; i++) {
+          samples[i] = view.getInt16(i * 2, true) / 32768;
+        }
+
+        const audioBuffer = context.createBuffer(
+          1,
+          sampleCount,
+          TTS_SAMPLE_RATE
+        );
+
+        audioBuffer.copyToChannel(samples, 0);
+
+        const source = context.createBufferSource();
+        source.buffer = audioBuffer;
+        source.connect(context.destination);
+
+        const startAt = Math.max(
+          nextPlayTimeRef.current,
+          context.currentTime + 0.25
+        );
+
+        source.start(startAt);
+        nextPlayTimeRef.current = startAt + audioBuffer.duration;
+
+        return;
+      }
+
+      const message = JSON.parse(event.data as string);
+
+      if (message.type === "ready") {
+        resolve();
+      }
+
+      if (message.type === "done") {
+        pendingSpeechRef.current?.resolve();
+        pendingSpeechRef.current = null;
+      }
+
+      if (message.type === "error") {
+        const error = new Error(message.message || "TTS failed");
+
+        if (pendingSpeechRef.current) {
+          pendingSpeechRef.current.reject(error);
+          pendingSpeechRef.current = null;
+        } else {
+          reject(error);
+        }
+      }
+    };
+
+    socket.onerror = () => {
+      const error = new Error("TTS WebSocket connection failed.");
+
+      if (pendingSpeechRef.current) {
+        pendingSpeechRef.current.reject(error);
+        pendingSpeechRef.current = null;
+      }
+
+      reject(error);
+    };
+
+    socket.onclose = () => {
+      const error = new Error("TTS WebSocket disconnected.");
+
+      if (pendingSpeechRef.current) {
+        pendingSpeechRef.current.reject(error);
+        pendingSpeechRef.current = null;
+      }
+
+      socketRef.current = null;
+      readyRef.current = null;
+    };
+  });
+
+  readyRef.current = readyPromise;
+  return readyPromise;
+}
 
 export default function App() {
   const microphoneStreamRef = useRef<MediaStream | null>(null);
@@ -119,15 +225,20 @@ export default function App() {
   const audioSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const audioProcessorRef = useRef<ScriptProcessorNode | null>(null);
   const silentGainRef = useRef<GainNode | null>(null);
-  const audioRef = useRef<HTMLAudioElement>(null);
-  const audioUrlRef = useRef<string | null>(null);
+  const ttsSocketRef = useRef<WebSocket | null>(null);
+  const ttsReadyRef = useRef<Promise<void> | null>(null);
+  const playbackContextRef = useRef<AudioContext | null>(null);
+  const nextPlayTimeRef = useRef(0);
+  const pendingSpeechRef = useRef<{
+    resolve: () => void;
+    reject: (error: Error) => void;
+  } | null>(null);
   const utteranceChunksRef = useRef<Uint8Array[]>([]);
   const utteranceBytesRef = useRef(0);
   const utteranceSamplesRef = useRef(0);
   const silenceSamplesRef = useRef(0);
   const speechStartedRef = useRef(false);
   const conversationRef = useRef<ChatTurn[]>([]);
-  const outOfContextCountRef = useRef(0);
   const activeRef = useRef(false);
   const mutedRef = useRef(false);
   const busyRef = useRef(false);
@@ -149,55 +260,80 @@ export default function App() {
     silenceSamplesRef.current = 0;
     speechStartedRef.current = false;
   };
+  const speakAndResume = async (
+  text: string,
+  endCallAfterPlayback = false,
+) => {
+  try {
+    await streamAzureSpeech(text);
 
-  const speakAndResume = async (text: string, endCallAfterPlayback = false) => {
-    const audio = audioRef.current;
-    if (!audio) {
+    if (endCallAfterPlayback) {
+      disconnect(true);
+    } else {
       busyRef.current = false;
-      setErrorText("Audio playback is unavailable in this browser.");
-      if (endCallAfterPlayback && activeRef.current) disconnect(true);
-      return;
     }
+  } catch (error) {
+    setErrorText(
+      error instanceof Error
+        ? error.message
+        : "Azure Speech could not play the response."
+    );
+
+    if (endCallAfterPlayback && activeRef.current) {
+      disconnect(true);
+    } else {
+      busyRef.current = false;
+    }
+  }
+};
+  const streamAzureSpeech = async (text: string): Promise<void> => {
+  if (!playbackContextRef.current) {
+    playbackContextRef.current = new AudioContext();
+  }
+
+  const context = playbackContextRef.current;
+  await context.resume();
+
+  await createTtsSocket(
+    ttsSocketRef,
+    ttsReadyRef,
+    playbackContextRef,
+    nextPlayTimeRef,
+    pendingSpeechRef,
+  );
+
+  if (ttsSocketRef.current?.readyState !== WebSocket.OPEN) {
+    throw new Error("TTS WebSocket is not connected.");
+  }
+
+  nextPlayTimeRef.current = context.currentTime + 0.25;
+
+  await new Promise<void>((resolve, reject) => {
+    pendingSpeechRef.current = { resolve, reject };
+
     try {
-      const blob = await requestAzureSpeech(text);
-      if (!activeRef.current) {
-        busyRef.current = false;
-        return;
-      }
-      if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
-      audioUrlRef.current = URL.createObjectURL(blob);
-      audio.src = audioUrlRef.current;
-      audio.onended = () => {
-        if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
-        audioUrlRef.current = null;
-        audio.removeAttribute("src");
-        if (endCallAfterPlayback) {
-          disconnect(true);
-        } else {
-          busyRef.current = false;
-        }
-      };
-      audio.onerror = () => {
-        setErrorText("Azure Speech audio could not be played by the browser.");
-        if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
-        audioUrlRef.current = null;
-        audio.removeAttribute("src");
-        if (endCallAfterPlayback) {
-          disconnect(true);
-        } else {
-          busyRef.current = false;
-        }
-      };
-      await audio.play();
+      ttsSocketRef.current!.send(JSON.stringify({
+        type: "speak",
+        text,
+      }));
     } catch (error) {
-      setErrorText(error instanceof Error ? error.message : "Azure Speech could not synthesize speech.");
-      if (endCallAfterPlayback && activeRef.current) {
-        disconnect(true);
-      } else {
-        busyRef.current = false;
-      }
+      pendingSpeechRef.current = null;
+      reject(error instanceof Error ? error : new Error("Unable to send TTS request."));
     }
-  };
+  });
+
+  // Wait for the final scheduled audio chunk to finish playing.
+  const remainingMs = Math.max(
+    0,
+    (nextPlayTimeRef.current - context.currentTime) * 1000,
+  );
+
+  if (remainingMs > 0) {
+    await new Promise<void>((resolve) => {
+      window.setTimeout(resolve, remainingMs);
+    });
+  }
+};
 
   const processUtterance = async (audio: Uint8Array) => {
     if (!activeRef.current || mutedRef.current || busyRef.current) return;
@@ -213,12 +349,8 @@ export default function App() {
       }
       addMessage("You", cleanText);
       conversationRef.current = [...conversationRef.current, { role: "user", content: cleanText }];
-      const assistantReply = await requestAssistantReply(
-        conversationRef.current,
-        outOfContextCountRef.current,
-      );
+      const assistantReply = await requestAssistantReply(conversationRef.current);
       if (!activeRef.current) return;
-      outOfContextCountRef.current = assistantReply.out_of_context_count;
       conversationRef.current = [
         ...conversationRef.current,
         { role: "assistant", content: assistantReply.reply },
@@ -318,7 +450,6 @@ export default function App() {
     setErrorText("");
     setMessages([]);
     conversationRef.current = [];
-    outOfContextCountRef.current = 0;
     setMuted(false);
     mutedRef.current = false;
     busyRef.current = true;
@@ -350,21 +481,21 @@ export default function App() {
   };
 
   const disconnect = (conversationEnded = false) => {
-    activeRef.current = false;
-    mutedRef.current = false;
-    busyRef.current = false;
-    stopMicrophoneCapture();
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.removeAttribute("src");
+    ttsSocketRef.current?.close();
+    ttsSocketRef.current = null;
+    ttsReadyRef.current = null;
+    pendingSpeechRef.current = null;
+
+    if (
+      playbackContextRef.current &&
+      playbackContextRef.current.state !== "closed"
+    ) {
+      void playbackContextRef.current.close();
     }
-    if (audioUrlRef.current) {
-      URL.revokeObjectURL(audioUrlRef.current);
-    }
-    audioUrlRef.current = null;
-    setMuted(false);
-    setSessionState(conversationEnded ? "ended" : "idle");
-  };
+
+    playbackContextRef.current = null;
+    nextPlayTimeRef.current = 0;
+  }
 
   const toggleMute = () => {
     const nextMuted = !muted;
@@ -377,14 +508,19 @@ export default function App() {
   };
 
   useEffect(() => () => {
-    activeRef.current = false;
-    stopMicrophoneCapture();
-    if (audioRef.current) {
-      audioRef.current.pause();
-      audioRef.current.removeAttribute("src");
+    ttsSocketRef.current?.close();
+    ttsSocketRef.current = null;
+    ttsReadyRef.current = null;
+    pendingSpeechRef.current = null;
+
+    if (
+      playbackContextRef.current &&
+      playbackContextRef.current.state !== "closed"
+    ) {
+      void playbackContextRef.current.close();
     }
-    if (audioUrlRef.current) URL.revokeObjectURL(audioUrlRef.current);
-    audioUrlRef.current = null;
+
+    playbackContextRef.current = null;
   }, []);
 
   const active = sessionState === "connected";
@@ -458,7 +594,6 @@ export default function App() {
         </section>
       </section>
       <footer className="footer"><span>© Bajaj Markets</span><span>For information only · Subject to eligibility and applicable terms</span></footer>
-      <audio ref={audioRef} playsInline />
     </main>
   );
 }
