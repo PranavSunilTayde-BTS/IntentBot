@@ -18,6 +18,22 @@ const INTERRUPTION_MIN_SPEECH_SAMPLES = TARGET_SAMPLE_RATE * 0.4;
 const SILENCE_DURATION_SAMPLES = TARGET_SAMPLE_RATE * 0.8;
 const MAX_UTTERANCE_SAMPLES = TARGET_SAMPLE_RATE * 20;
 
+function closeWebSocket(socket: WebSocket | null, reason?: string) {
+  if (!socket) return;
+
+  const close = () => {
+    if (socket.readyState === WebSocket.OPEN) {
+      socket.close(1000, reason);
+    }
+  };
+
+  if (socket.readyState === WebSocket.CONNECTING) {
+    socket.addEventListener("open", close, { once: true });
+  } else {
+    close();
+  }
+}
+
 const stateLabels: Record<SessionState, string> = {
   idle: "Ready when you are",
   "requesting-mic": "Waiting for microphone permission…",
@@ -330,7 +346,7 @@ export default function App() {
     ttsSocketRef.current = null;
     ttsReadyRef.current = null;
     readyCancelRef.current = null;
-    socket?.close(1000, "Speech interrupted");
+    closeWebSocket(socket, "Speech interrupted");
   };
   const speakAndResume = async (
   text: string,
@@ -642,7 +658,7 @@ export default function App() {
       source.disconnect();
     }
     ttsSourcesRef.current.clear();
-    ttsSocketRef.current?.close();
+    closeWebSocket(ttsSocketRef.current);
     ttsSocketRef.current = null;
     ttsReadyRef.current = null;
     stopMicrophoneCapture();
@@ -676,7 +692,7 @@ export default function App() {
     readyCancelRef.current?.();
     readyCancelRef.current = null;
     stopMicrophoneCapture();
-    ttsSocketRef.current?.close();
+    closeWebSocket(ttsSocketRef.current);
     ttsSocketRef.current = null;
     ttsReadyRef.current = null;
     pendingSpeechRef.current = null;
