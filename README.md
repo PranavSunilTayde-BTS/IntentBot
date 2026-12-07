@@ -34,6 +34,8 @@ The Vite development server proxies API requests to FastAPI. To serve the UI fro
 
 Browser microphone → Pipecat Azure Speech STT → Azure OpenAI intent routing → FAISS personal-loan knowledge retrieval and grounded Azure OpenAI answer (for questions) → Pipecat Azure Speech TTS → browser audio playback. Speech input is captured as mono 16 kHz signed 16-bit PCM, split into utterances after a short silence, and limited to 20 seconds per utterance. Azure OpenAI and Azure Speech use separate resource credentials. The app does not store audio or conversation history.
 
+The browser continues monitoring the microphone during assistant playback. A sustained voice-activity gate must detect at least 0.4 seconds of speech-like audio before interrupting playback; the browser requests echo cancellation and noise suppression where supported, then cancels the active TTS WebSocket and submits the captured utterance for transcription. These measures reduce false interruptions from room noise and speaker echo, but cannot eliminate them in every device or acoustic environment.
+
 The assistant may make one gentle follow-up offer after a mild initial decline. It must accept a second decline, a clear refusal, or a request not to be contacted without pitching again.
 
 For questions that cannot be answered from the loan knowledge base, the assistant says exactly “Sorry, I don't have that information available.” for the first three unsupported questions in a voice session. On the fourth, it gives a brief closing and ends the browser voice session after speaking it. Conversational replies such as yes/no, greetings, and refusals do not count as unsupported questions.

@@ -4,7 +4,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Literal, Optional
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Request, Response, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from loguru import logger
@@ -13,11 +13,15 @@ from pydantic import BaseModel, Field
 
 from app.config import Settings, get_settings
 from app.prompts import SYSTEM_PROMPT
-from app.speech import synthesize_azure_speech, transcribe_azure_speech
+from app.speech import synthesize_azure_speech, transcribe_azure_speech, PersistentAzureTTS, initialize_stt, shutdown_stt, StreamingAzureTTS
 from rag.chain import answer_question, classify_customer_message
 
+import asyncio
+
+tts_manager: PersistentAzureTTS | None = None
+
 MAX_AUDIO_BYTES = 1_000_000
-MAX_OUT_OF_CONTEXT_QUESTIONS = 3
+# counter = 0
 
 
 class ChatMessage(BaseModel):
@@ -27,13 +31,10 @@ class ChatMessage(BaseModel):
 
 class ChatRequest(BaseModel):
     messages: List[ChatMessage] = Field(max_length=24)
-    out_of_context_count: int = Field(default=0, ge=0, le=MAX_OUT_OF_CONTEXT_QUESTIONS)
 
 
 class ChatResponse(BaseModel):
     reply: str
-    out_of_context_count: int = 0
-    end_call: bool = False
 
 
 class SpeechRequest(BaseModel):
@@ -69,6 +70,25 @@ def create_app(settings: Settings = None) -> FastAPI:
         version="1.0.0",
         lifespan=lifespan,
     )
+
+    @app.on_event("startup")
+    async def startup_event():
+        global tts_manager
+
+        if not active_settings.azure_speech_endpoint:
+            tts_manager = PersistentAzureTTS(active_settings)
+            await tts_manager.start()
+        await initialize_stt(active_settings)
+    
+    @app.on_event("shutdown")
+    async def shutdown_event():
+        global tts_manager
+
+        if tts_manager:
+            await tts_manager.close()
+            tts_manager = None
+        await shutdown_stt()
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=list(active_settings.allowed_origins),
@@ -76,6 +96,42 @@ def create_app(settings: Settings = None) -> FastAPI:
         allow_methods=["GET", "POST", "PATCH", "OPTIONS"],
         allow_headers=["Content-Type"],
     )
+
+    @app.websocket("/ws/tts")
+    async def tts_websocket(websocket: WebSocket):
+
+        await websocket.accept()
+
+        tts_session = StreamingAzureTTS(active_settings)
+
+        try:
+            await tts_session.start()
+
+            await websocket.send_json({
+                "type": "ready"
+            })
+
+            while True:
+
+                data = await websocket.receive_json()
+
+                if data.get("type") == "speak":
+
+                    text = data.get("text", "")
+
+                    await tts_session.speak(
+                        text,
+                        websocket,
+                    )
+
+        except WebSocketDisconnect:
+            print("Browser disconnected")
+
+        except Exception as exc:
+            print(f"TTS WebSocket error: {exc}")
+
+        finally:
+            await tts_session.close()
 
     @app.get("/healthz", tags=["operations"])
     async def liveness() -> dict:
@@ -96,14 +152,15 @@ def create_app(settings: Settings = None) -> FastAPI:
         if request.messages and request.messages[-1].role != "user":
             raise HTTPException(status_code=400, detail="The last conversation message must be from the user")
         try:
+        #Below is RAG 
             if request.messages:
                 question = request.messages[-1].content
-                search_query = await classify_customer_message(
+                category, search_query = await classify_customer_message(
                     azure_client,
                     active_settings.azure_openai_deployment,
                     question,
                 )
-                if search_query is not None:
+                if category=="PERSONAL_LOAN_QUERY":
                     answer = await answer_question(
                         azure_client,
                         active_settings.azure_openai_deployment,
@@ -111,23 +168,20 @@ def create_app(settings: Settings = None) -> FastAPI:
                         search_query,
                     )
                     if answer is None:
-                        if request.out_of_context_count >= MAX_OUT_OF_CONTEXT_QUESTIONS:
-                            return ChatResponse(
-                                reply=(
-                                    "Sorry, I don't have that information available. "
-                                    "I’ll end this conversation now. Goodbye."
-                                ),
-                                out_of_context_count=MAX_OUT_OF_CONTEXT_QUESTIONS + 1,
-                                end_call=True,
-                            )
                         return ChatResponse(
-                            reply="Sorry, I don't have that information available.",
-                            out_of_context_count=request.out_of_context_count + 1,
-                        )
+                                reply=(
+                                    "Mujhe maaf kijiye, mujhe is sawaal ka turant jawab nahi pata. Kya aap chahenge ki main team se aapki eligibility aur available options ke baare mein jaankari dilwa doon?"
+                                ),
+                            
+                                end_call=False,
+                            )
+    
                     return ChatResponse(
                         reply=answer,
-                        out_of_context_count=request.out_of_context_count,
+                        end_call=False,
                     )
+
+            
 
             result = await azure_client.chat.completions.create(
                 model=active_settings.azure_openai_deployment,
@@ -142,14 +196,17 @@ def create_app(settings: Settings = None) -> FastAPI:
             if not reply:
                 raise HTTPException(status_code=502, detail="Azure OpenAI returned an empty reply")
             return ChatResponse(
-                reply=reply,
-                out_of_context_count=request.out_of_context_count,
+                reply=reply
             )
         except HTTPException:
             raise
         except Exception as error:
             status_code = getattr(error, "status_code", None)
-            logger.error("Azure OpenAI chat request failed (HTTP {})", status_code or "unknown")
+            logger.exception(
+                "Azure OpenAI chat request failed ({}; HTTP {})",
+                type(error).__name__,
+                status_code or "unknown",
+            )
             if status_code in (401, 403):
                 detail = f"Azure OpenAI rejected the credential (HTTP {status_code}); verify the Azure key and resource endpoint."
             elif status_code == 404:
