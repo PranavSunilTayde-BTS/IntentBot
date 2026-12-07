@@ -650,26 +650,23 @@ class StreamingAzureTTS:
         self.started = asyncio.Event()
         self.lock = asyncio.Lock()
 
+   
     def _create_tts(self):
-
         options = {
             "api_key": self.settings.azure_speech_key,
+            "region": self.settings.azure_speech_region,
             "settings": AzureTTSService.Settings(
                 voice=self.settings.azure_speech_voice,
                 language=Language.HI_IN,
-                rate="1.3",
             ),
             "sample_rate": 24000,
         }
 
         if self.settings.azure_speech_endpoint:
-            options["private_endpoint"] = (
-                self.settings.azure_speech_endpoint
-            )
-        else:
-            options["region"] = self.settings.azure_speech_region
+            options["private_endpoint"] = self.settings.azure_speech_endpoint
 
         return AzureTTSService(**options)
+
 
     async def start(self):
 
