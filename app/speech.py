@@ -660,8 +660,6 @@ class StreamingAzureTTS:
                 rate="1.3",
             ),
             "sample_rate": 24000,
-            "push_start_frame": True,
-            "push_stop_frames": True,
         }
 
         if self.settings.azure_speech_endpoint:
