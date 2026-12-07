@@ -58,36 +58,30 @@ def create_app(settings: Settings = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        global tts_manager
+
         active_settings.validate()
         logger.info("Azure OpenAI voice assistant API starting")
-        yield
-        if azure_client:
-            await azure_client.close()
-        logger.info("Azure OpenAI voice assistant API stopped")
+        try:
+            if not active_settings.azure_speech_endpoint:
+                tts_manager = PersistentAzureTTS(active_settings)
+                await tts_manager.start()
+            await initialize_stt(active_settings)
+            yield
+        finally:
+            if tts_manager:
+                await tts_manager.close()
+                tts_manager = None
+            await shutdown_stt()
+            if azure_client:
+                await azure_client.close()
+            logger.info("Azure OpenAI voice assistant API stopped")
 
     app = FastAPI(
         title="Bajaj Markets Voice Assistant",
         version="1.0.0",
         lifespan=lifespan,
     )
-
-    @app.on_event("startup")
-    async def startup_event():
-        global tts_manager
-
-        if not active_settings.azure_speech_endpoint:
-            tts_manager = PersistentAzureTTS(active_settings)
-            await tts_manager.start()
-        await initialize_stt(active_settings)
-    
-    @app.on_event("shutdown")
-    async def shutdown_event():
-        global tts_manager
-
-        if tts_manager:
-            await tts_manager.close()
-            tts_manager = None
-        await shutdown_stt()
 
     app.add_middleware(
         CORSMiddleware,

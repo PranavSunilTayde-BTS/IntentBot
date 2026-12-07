@@ -3,6 +3,7 @@ import wave
 from io import BytesIO
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 from pipecat.frames.frames import TranscriptionFrame
 from pipecat.processors.frame_processor import FrameDirection
@@ -10,6 +11,34 @@ from pipecat.processors.frame_processor import FrameDirection
 from app.config import Settings
 from app.main import create_app
 from app.prompts import SYSTEM_PROMPT
+
+
+@pytest.fixture(autouse=True)
+def mock_speech_lifecycle(monkeypatch):
+    import app.main as main_module
+
+    calls = []
+
+    class FakePersistentAzureTTS:
+        def __init__(self, _settings) -> None:
+            pass
+
+        async def start(self) -> None:
+            calls.append("tts_start")
+
+        async def close(self) -> None:
+            calls.append("tts_close")
+
+    async def initialize_stt(_settings) -> None:
+        calls.append("stt_start")
+
+    async def shutdown_stt() -> None:
+        calls.append("stt_close")
+
+    monkeypatch.setattr(main_module, "PersistentAzureTTS", FakePersistentAzureTTS)
+    monkeypatch.setattr(main_module, "initialize_stt", initialize_stt)
+    monkeypatch.setattr(main_module, "shutdown_stt", shutdown_stt)
+    return calls
 
 
 def build_client() -> TestClient:
@@ -21,6 +50,41 @@ def build_client() -> TestClient:
         azure_openai_deployment="gpt-4o-mini",
     )
     return TestClient(create_app(settings))
+
+
+def test_app_lifespan_starts_and_stops_speech_services(mock_speech_lifecycle) -> None:
+    settings = Settings(
+        openai_api_key="test-azure-key",
+        azure_speech_key="speech-test-key",
+        azure_speech_region="eastus",
+        azure_openai_endpoint="https://example.openai.azure.com/",
+        azure_openai_deployment="gpt-4o-mini",
+    )
+
+    with TestClient(create_app(settings)):
+        assert mock_speech_lifecycle == ["tts_start", "stt_start"]
+
+    assert mock_speech_lifecycle == [
+        "tts_start",
+        "stt_start",
+        "tts_close",
+        "stt_close",
+    ]
+
+
+def test_app_lifespan_starts_stt_with_custom_endpoint(mock_speech_lifecycle) -> None:
+    settings = Settings(
+        openai_api_key="test-azure-key",
+        azure_speech_key="speech-test-key",
+        azure_speech_endpoint="https://speech-resource.cognitiveservices.azure.com",
+        azure_openai_endpoint="https://example.openai.azure.com/",
+        azure_openai_deployment="gpt-4o-mini",
+    )
+
+    with TestClient(create_app(settings)):
+        assert mock_speech_lifecycle == ["stt_start"]
+
+    assert mock_speech_lifecycle == ["stt_start", "stt_close"]
 
 
 def test_liveness_and_readiness() -> None:
@@ -581,6 +645,23 @@ def test_azure_speech_transcription_rejects_invalid_audio_payloads() -> None:
     assert empty.status_code == 400
 
 
+def test_trim_silence_preserves_trailing_audio_for_stt_finalization() -> None:
+    import numpy as np
+    import app.speech as speech_module
+
+    audio = np.concatenate((
+        np.zeros(1600, dtype=np.int16),
+        np.full(1600, 1000, dtype=np.int16),
+        np.zeros(32000, dtype=np.int16),
+    )).tobytes()
+
+    trimmed = speech_module.trim_silence(audio)
+    samples = np.frombuffer(trimmed, dtype=np.int16)
+
+    assert len(samples) == 1600 + 1600 + 16000
+    assert np.all(samples[-16000:] == 0)
+
+
 def test_azure_speech_transcription_uses_pipecat_stt_and_region(monkeypatch) -> None:
     import app.speech as speech_module
 
@@ -689,3 +770,48 @@ def test_azure_speech_stt_uses_custom_resource_endpoint(monkeypatch) -> None:
         "wss://speech-resource.cognitiveservices.azure.com"
     )
     assert "region" not in calls
+
+
+def test_streaming_tts_uses_configured_region(monkeypatch) -> None:
+    import app.speech as speech_module
+
+    calls = {}
+
+    class FakeAzureTTS:
+        class Settings:
+            def __init__(self, **kwargs) -> None:
+                self.__dict__.update(kwargs)
+
+        def __init__(self, **kwargs) -> None:
+            calls.update(kwargs)
+
+    monkeypatch.setattr(speech_module, "AzureTTSService", FakeAzureTTS)
+    session = speech_module.StreamingAzureTTS.__new__(
+        speech_module.StreamingAzureTTS
+    )
+    session.settings = Settings(
+        azure_speech_key="speech-test-key",
+        azure_speech_region="eastus",
+        azure_speech_endpoint="https://speech-resource.cognitiveservices.azure.com",
+    )
+
+    session._create_tts()
+
+    assert calls["api_key"] == "speech-test-key"
+    assert calls["region"] == "eastus"
+    assert "private_endpoint" not in calls
+
+
+def test_streaming_tts_requires_region_even_with_custom_endpoint() -> None:
+    import app.speech as speech_module
+
+    session = speech_module.StreamingAzureTTS.__new__(
+        speech_module.StreamingAzureTTS
+    )
+    session.settings = Settings(
+        azure_speech_key="speech-test-key",
+        azure_speech_endpoint="https://speech-resource.cognitiveservices.azure.com",
+    )
+
+    with pytest.raises(RuntimeError, match="Streaming Azure TTS requires AZURE_SPEECH_REGION"):
+        session._create_tts()
