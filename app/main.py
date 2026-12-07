@@ -13,12 +13,14 @@ from pydantic import BaseModel, Field
 
 from app.config import Settings, get_settings
 from app.prompts import SYSTEM_PROMPT
-from app.speech import synthesize_azure_speech, transcribe_azure_speech, PersistentAzureTTS, initialize_stt, shutdown_stt, StreamingAzureTTS
+from app.speech import (
+    initialize_tts,
+    shutdown_tts,
+    StreamingAzureTTS,
+    synthesize_azure_speech,
+    transcribe_azure_speech,
+)
 from rag.chain import answer_question, classify_customer_message
-
-import asyncio
-
-tts_manager: PersistentAzureTTS | None = None
 
 MAX_AUDIO_BYTES = 1_000_000
 # counter = 0
@@ -60,34 +62,21 @@ def create_app(settings: Settings = None) -> FastAPI:
     async def lifespan(_app: FastAPI):
         active_settings.validate()
         logger.info("Azure OpenAI voice assistant API starting")
-        yield
-        if azure_client:
-            await azure_client.close()
-        logger.info("Azure OpenAI voice assistant API stopped")
+        try:
+            if not active_settings.azure_speech_endpoint:
+                await initialize_tts(active_settings)
+            yield
+        finally:
+            await shutdown_tts()
+            if azure_client:
+                await azure_client.close()
+            logger.info("Azure OpenAI voice assistant API stopped")
 
     app = FastAPI(
         title="Bajaj Markets Voice Assistant",
         version="1.0.0",
         lifespan=lifespan,
     )
-
-    @app.on_event("startup")
-    async def startup_event():
-        global tts_manager
-
-        if not active_settings.azure_speech_endpoint:
-            tts_manager = PersistentAzureTTS(active_settings)
-            await tts_manager.start()
-        await initialize_stt(active_settings)
-    
-    @app.on_event("shutdown")
-    async def shutdown_event():
-        global tts_manager
-
-        if tts_manager:
-            await tts_manager.close()
-            tts_manager = None
-        await shutdown_stt()
 
     app.add_middleware(
         CORSMiddleware,
@@ -99,39 +88,40 @@ def create_app(settings: Settings = None) -> FastAPI:
 
     @app.websocket("/ws/tts")
     async def tts_websocket(websocket: WebSocket):
-
         await websocket.accept()
-
-        tts_session = StreamingAzureTTS(active_settings)
+        tts_session: StreamingAzureTTS | None = None
 
         try:
+            tts_session = StreamingAzureTTS(active_settings)
             await tts_session.start()
 
-            await websocket.send_json({
-                "type": "ready"
-            })
-
+            await websocket.send_json({"type": "ready"})
             while True:
-
                 data = await websocket.receive_json()
-
                 if data.get("type") == "speak":
-
-                    text = data.get("text", "")
-
-                    await tts_session.speak(
-                        text,
-                        websocket,
-                    )
+                    await tts_session.speak(data.get("text", ""), websocket)
 
         except WebSocketDisconnect:
-            print("Browser disconnected")
+            logger.debug("TTS WebSocket client disconnected")
 
         except Exception as exc:
-            print(f"TTS WebSocket error: {exc}")
+            logger.exception("TTS WebSocket error: {}", exc)
+            try:
+                await websocket.send_json(
+                    {
+                        "type": "error",
+                        "message": (
+                            "Azure Speech could not initialize TTS. Check the "
+                            "Speech region and credentials."
+                        ),
+                    }
+                )
+            except Exception:
+                logger.debug("Could not send TTS error to disconnected client")
 
         finally:
-            await tts_session.close()
+            if tts_session:
+                await tts_session.close()
 
     @app.get("/healthz", tags=["operations"])
     async def liveness() -> dict:
