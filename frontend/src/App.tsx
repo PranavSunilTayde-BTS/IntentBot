@@ -11,6 +11,15 @@ type ChatRole = "user" | "assistant";
 type Message = { id: number; speaker: Speaker; text: string };
 type ChatTurn = { role: ChatRole; content: string };
 type AssistantReply = { reply: string; end_call: boolean };
+type PendingSpeech = {
+  resolve: () => void;
+  reject: (error: Error) => void;
+  audioSources: number;
+  audioBytes: number;
+  audioPeak: number;
+  streamDone: boolean;
+  settled: boolean;
+};
 const TARGET_SAMPLE_RATE = 16000;
 const SPEECH_RMS_THRESHOLD = 0.012;
 const INTERRUPTION_RMS_THRESHOLD = 0.02;
@@ -137,10 +146,7 @@ function createTtsSocket(
   ttsSourcesRef: React.MutableRefObject<Set<AudioBufferSourceNode>>,
   assistantSpeakingRef: React.MutableRefObject<boolean>,
   readyCancelRef: React.MutableRefObject<(() => void) | null>,
-  pendingSpeechRef: React.MutableRefObject<{
-    resolve: () => void;
-    reject: (error: Error) => void;
-  } | null>,
+  pendingSpeechRef: React.MutableRefObject<PendingSpeech | null>,
 ): Promise<void> {
 
   if (socketRef.current?.readyState === WebSocket.OPEN && readyRef.current) {
@@ -168,49 +174,77 @@ function createTtsSocket(
       if (socketRef.current !== socket) return;
 
       if (event.data instanceof ArrayBuffer) {
-        if (!assistantSpeakingRef.current) return;
+        const speech = pendingSpeechRef.current;
+        if (!assistantSpeakingRef.current || !speech) return;
         const context = playbackContextRef.current;
 
         if (!context) return;
 
-        // Azure sends mono, signed 16-bit PCM.
-        const sampleCount = Math.floor(event.data.byteLength / 2);
-        const view = new DataView(event.data);
-        const samples = new Float32Array(sampleCount);
+        try {
+          if (context.state !== "running") {
+            throw new Error("Audio playback was suspended by the browser. Please reconnect and allow audio playback.");
+          }
+          if (event.data.byteLength < 2 || event.data.byteLength % 2 !== 0) {
+            throw new Error("The speech service returned an invalid audio chunk.");
+          }
 
-        for (let i = 0; i < sampleCount; i++) {
-          samples[i] = view.getInt16(i * 2, true) / 32768;
+          // Both configured TTS paths return mono, signed 16-bit PCM at 24 kHz.
+          const sampleCount = event.data.byteLength / 2;
+          const view = new DataView(event.data);
+          const samples = new Float32Array(sampleCount);
+          for (let i = 0; i < sampleCount; i += 1) {
+            samples[i] = view.getInt16(i * 2, true) / 32768;
+            speech.audioPeak = Math.max(speech.audioPeak, Math.abs(samples[i]));
+          }
+          speech.audioBytes += event.data.byteLength;
+
+          const audioBuffer = context.createBuffer(1, sampleCount, TTS_SAMPLE_RATE);
+          audioBuffer.copyToChannel(samples, 0);
+
+          const source = context.createBufferSource();
+          source.buffer = audioBuffer;
+          source.connect(context.destination);
+          ttsSourcesRef.current.add(source);
+          speech.audioSources += 1;
+          source.onended = () => {
+            ttsSourcesRef.current.delete(source);
+            source.disconnect();
+            speech.audioSources = Math.max(0, speech.audioSources - 1);
+            if (speech.streamDone && speech.audioSources === 0 && !speech.settled) {
+              speech.settled = true;
+              if (pendingSpeechRef.current === speech) pendingSpeechRef.current = null;
+              speech.resolve();
+            }
+          };
+
+          const startAt = Math.max(nextPlayTimeRef.current, context.currentTime + 0.03);
+          source.start(startAt);
+          nextPlayTimeRef.current = startAt + audioBuffer.duration;
+        } catch (error) {
+          const playbackError = error instanceof Error ? error : new Error("Unable to play assistant speech.");
+          if (!speech.settled) {
+            speech.settled = true;
+            if (pendingSpeechRef.current === speech) pendingSpeechRef.current = null;
+            speech.reject(playbackError);
+          }
+          assistantSpeakingRef.current = false;
         }
-
-        const audioBuffer = context.createBuffer(
-          1,
-          sampleCount,
-          TTS_SAMPLE_RATE
-        );
-
-        audioBuffer.copyToChannel(samples, 0);
-
-        const source = context.createBufferSource();
-        source.buffer = audioBuffer;
-        source.connect(context.destination);
-        ttsSourcesRef.current.add(source);
-        source.onended = () => {
-          ttsSourcesRef.current.delete(source);
-          source.disconnect();
-        };
-
-        const startAt = Math.max(
-          nextPlayTimeRef.current,
-          context.currentTime + 0.25
-        );
-
-        source.start(startAt);
-        nextPlayTimeRef.current = startAt + audioBuffer.duration;
 
         return;
       }
 
-      const message = JSON.parse(event.data as string);
+      let message: { type?: string; message?: string };
+      try {
+        message = JSON.parse(event.data as string) as { type?: string; message?: string };
+      } catch {
+        const speech = pendingSpeechRef.current;
+        if (speech && !speech.settled) {
+          speech.settled = true;
+          pendingSpeechRef.current = null;
+          speech.reject(new Error("The speech service returned an invalid response."));
+        }
+        return;
+      }
 
       if (message.type === "ready") {
         if (!readySettled) {
@@ -220,15 +254,30 @@ function createTtsSocket(
       }
 
       if (message.type === "done") {
-        pendingSpeechRef.current?.resolve();
-        pendingSpeechRef.current = null;
+        const speech = pendingSpeechRef.current;
+        if (speech) {
+          speech.streamDone = true;
+          if (speech.audioBytes === 0 || speech.audioPeak < 0.0001) {
+            speech.settled = true;
+            pendingSpeechRef.current = null;
+            speech.reject(new Error("The speech service returned no audible audio."));
+            return;
+          }
+          if (speech.audioSources === 0 && !speech.settled) {
+            speech.settled = true;
+            pendingSpeechRef.current = null;
+            speech.resolve();
+          }
+        }
       }
 
       if (message.type === "error") {
         const error = new Error(message.message || "TTS failed");
 
         if (pendingSpeechRef.current) {
-          pendingSpeechRef.current.reject(error);
+          const speech = pendingSpeechRef.current;
+          speech.settled = true;
+          speech.reject(error);
           pendingSpeechRef.current = null;
         } else {
           reject(error);
@@ -241,7 +290,9 @@ function createTtsSocket(
       const error = new Error("TTS WebSocket connection failed.");
 
       if (pendingSpeechRef.current) {
-        pendingSpeechRef.current.reject(error);
+        const speech = pendingSpeechRef.current;
+        speech.settled = true;
+        speech.reject(error);
         pendingSpeechRef.current = null;
       }
       if (!readySettled) {
@@ -259,7 +310,9 @@ function createTtsSocket(
         reject(error);
       }
       if (pendingSpeechRef.current) {
-        pendingSpeechRef.current.reject(error);
+        const speech = pendingSpeechRef.current;
+        speech.settled = true;
+        speech.reject(error);
         pendingSpeechRef.current = null;
       }
 
@@ -281,6 +334,7 @@ export default function App() {
   const audioSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
   const audioProcessorRef = useRef<ScriptProcessorNode | null>(null);
   const silentGainRef = useRef<GainNode | null>(null);
+  const voiceSocketRef = useRef<WebSocket | null>(null);
   const ttsSocketRef = useRef<WebSocket | null>(null);
   const ttsReadyRef = useRef<Promise<void> | null>(null);
   const playbackContextRef = useRef<AudioContext | null>(null);
@@ -292,10 +346,8 @@ export default function App() {
   const interruptionCandidateSamplesRef = useRef(0);
   const interruptionCandidateGapSamplesRef = useRef(0);
   const noiseFloorRef = useRef(0);
-  const pendingSpeechRef = useRef<{
-    resolve: () => void;
-    reject: (error: Error) => void;
-  } | null>(null);
+  const pendingSpeechRef = useRef<PendingSpeech | null>(null);
+  const speechGenerationRef = useRef(0);
   const utteranceChunksRef = useRef<Uint8Array[]>([]);
   const utteranceBytesRef = useRef(0);
   const utteranceSamplesRef = useRef(0);
@@ -328,6 +380,7 @@ export default function App() {
   };
   const stopAssistantSpeech = () => {
     if (!assistantSpeakingRef.current) return;
+    speechGenerationRef.current += 1;
     assistantSpeakingRef.current = false;
     busyRef.current = false;
 
@@ -343,22 +396,42 @@ export default function App() {
 
     const playbackContext = playbackContextRef.current;
     nextPlayTimeRef.current = playbackContext?.currentTime ?? 0;
-    pendingSpeechRef.current?.resolve();
+    if (pendingSpeechRef.current && !pendingSpeechRef.current.settled) {
+      pendingSpeechRef.current.settled = true;
+      pendingSpeechRef.current.resolve();
+    }
     pendingSpeechRef.current = null;
 
-    const socket = ttsSocketRef.current;
+    if (voiceSocketRef.current?.readyState === WebSocket.OPEN) {
+      voiceSocketRef.current.send(JSON.stringify({
+        type: "assistant_speaking",
+        speaking: false,
+      }));
+    }
+    if (ttsSocketRef.current?.readyState === WebSocket.OPEN) {
+      ttsSocketRef.current.send(JSON.stringify({ type: "cancel" }));
+    }
+    const interruptedTtsSocket = ttsSocketRef.current;
     ttsSocketRef.current = null;
     ttsReadyRef.current = null;
     readyCancelRef.current = null;
-    closeWebSocket(socket, "Speech interrupted");
+    closeWebSocket(interruptedTtsSocket, "Speech interrupted");
   };
   const speakAndResume = async (
   text: string,
   endCallAfterPlayback = false,
 ) => {
+  const generation = ++speechGenerationRef.current;
   try {
     await streamAzureSpeech(text);
+    if (generation !== speechGenerationRef.current) return;
     assistantSpeakingRef.current = false;
+    if (voiceSocketRef.current?.readyState === WebSocket.OPEN) {
+      voiceSocketRef.current.send(JSON.stringify({
+        type: "assistant_speaking",
+        speaking: false,
+      }));
+    }
 
     if (endCallAfterPlayback) {
       disconnect(true);
@@ -366,12 +439,40 @@ export default function App() {
       busyRef.current = false;
     }
   } catch (error) {
+    if (generation !== speechGenerationRef.current) return;
+    let playbackError: unknown = error;
+    try {
+      await playSpeechFallback(text, generation);
+      if (generation !== speechGenerationRef.current) return;
+      assistantSpeakingRef.current = false;
+      if (voiceSocketRef.current?.readyState === WebSocket.OPEN) {
+        voiceSocketRef.current.send(JSON.stringify({
+          type: "assistant_speaking",
+          speaking: false,
+        }));
+      }
+      if (endCallAfterPlayback) {
+        disconnect(true);
+      } else {
+        busyRef.current = false;
+      }
+      return;
+    } catch (fallbackError) {
+      if (generation !== speechGenerationRef.current) return;
+      playbackError = fallbackError;
+    }
     assistantSpeakingRef.current = false;
+    if (voiceSocketRef.current?.readyState === WebSocket.OPEN) {
+      voiceSocketRef.current.send(JSON.stringify({
+        type: "assistant_speaking",
+        speaking: false,
+      }));
+    }
     if (!activeRef.current) return;
     setErrorText(
-      error instanceof Error
-        ? error.message
-        : "Azure Speech could not play the response."
+      playbackError instanceof Error
+        ? `Speech playback and its retry failed: ${playbackError.message}`
+        : "Speech playback and its retry failed.",
     );
 
     if (endCallAfterPlayback && activeRef.current) {
@@ -381,6 +482,58 @@ export default function App() {
     }
   }
 };
+
+  const playSpeechFallback = async (text: string, generation: number): Promise<void> => {
+    assistantSpeakingRef.current = true;
+    if (voiceSocketRef.current?.readyState === WebSocket.OPEN) {
+      voiceSocketRef.current.send(JSON.stringify({
+        type: "assistant_speaking",
+        speaking: true,
+      }));
+    }
+
+    let context = playbackContextRef.current;
+    if (!context || context.state === "closed") {
+      context = new AudioContext();
+      playbackContextRef.current = context;
+    }
+    await context.resume();
+
+    const response = await fetch("/api/speech", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text }),
+    });
+    if (!response.ok) {
+      throw new Error("The backup speech service could not generate audio.");
+    }
+
+    const audio = await context.decodeAudioData(await response.arrayBuffer());
+    if (generation !== speechGenerationRef.current) return;
+    if (audio.length === 0 || audio.duration <= 0) {
+      throw new Error("The backup speech service returned empty audio.");
+    }
+
+    const source = context.createBufferSource();
+    source.buffer = audio;
+    source.connect(context.destination);
+    ttsSourcesRef.current.add(source);
+    nextPlayTimeRef.current = context.currentTime + 0.03;
+    await new Promise<void>((resolve, reject) => {
+      source.onended = () => {
+        ttsSourcesRef.current.delete(source);
+        source.disconnect();
+        resolve();
+      };
+      try {
+        source.start(nextPlayTimeRef.current);
+      } catch (playbackError) {
+        ttsSourcesRef.current.delete(source);
+        source.disconnect();
+        reject(playbackError instanceof Error ? playbackError : new Error("Unable to play backup speech."));
+      }
+    });
+  };
   const streamAzureSpeech = async (text: string): Promise<void> => {
   if (!playbackContextRef.current) {
     playbackContextRef.current = new AudioContext();
@@ -388,6 +541,14 @@ export default function App() {
 
   const context = playbackContextRef.current;
   await context.resume();
+
+  assistantSpeakingRef.current = true;
+  if (voiceSocketRef.current?.readyState === WebSocket.OPEN) {
+    voiceSocketRef.current.send(JSON.stringify({
+      type: "assistant_speaking",
+      speaking: true,
+    }));
+  }
 
   await createTtsSocket(
     ttsSocketRef,
@@ -404,11 +565,18 @@ export default function App() {
     throw new Error("TTS WebSocket is not connected.");
   }
 
-  nextPlayTimeRef.current = context.currentTime + 0.25;
-  assistantSpeakingRef.current = true;
-
+  nextPlayTimeRef.current = context.currentTime + 0.03;
   await new Promise<void>((resolve, reject) => {
-    pendingSpeechRef.current = { resolve, reject };
+    const speech: PendingSpeech = {
+      resolve,
+      reject,
+      audioSources: 0,
+      audioBytes: 0,
+      audioPeak: 0,
+      streamDone: false,
+      settled: false,
+    };
+    pendingSpeechRef.current = speech;
 
     try {
       ttsSocketRef.current!.send(JSON.stringify({
@@ -416,38 +584,20 @@ export default function App() {
         text,
       }));
     } catch (error) {
+      speech.settled = true;
       pendingSpeechRef.current = null;
       reject(error instanceof Error ? error : new Error("Unable to send TTS request."));
     }
   });
 
-  if (!assistantSpeakingRef.current) return;
-
-  // Wait for the final scheduled audio chunk to finish playing.
-  const remainingMs = Math.max(
-    0,
-    (nextPlayTimeRef.current - context.currentTime) * 1000,
-  );
-
-  if (remainingMs > 0) {
-    await new Promise<void>((resolve) => {
-      window.setTimeout(resolve, remainingMs);
-    });
-  }
 };
 
-  const processUtterance = async (audio: Uint8Array) => {
-    if (!activeRef.current || mutedRef.current || busyRef.current) return;
+  const processRecognizedTranscript = async (cleanText: string) => {
+    if (!activeRef.current || mutedRef.current || busyRef.current || !cleanText.trim()) return;
     busyRef.current = true;
     setErrorText("");
 
     try {
-      const cleanText = await requestAzureTranscription(audio);
-      if (!activeRef.current) return;
-      if (!cleanText) {
-        busyRef.current = false;
-        return;
-      }
       addMessage("You", cleanText);
       conversationRef.current = [...conversationRef.current, { role: "user", content: cleanText }];
       const assistantReply = await requestAssistantReply(conversationRef.current);
@@ -466,6 +616,68 @@ export default function App() {
     }
   };
 
+  const processUtterance = async (audio: Uint8Array) => {
+    if (!activeRef.current || mutedRef.current || busyRef.current) return;
+    busyRef.current = true;
+    setErrorText("");
+
+    try {
+      const cleanText = await requestAzureTranscription(audio);
+      if (!activeRef.current) return;
+      if (!cleanText) {
+        busyRef.current = false;
+        return;
+      }
+      busyRef.current = false;
+      await processRecognizedTranscript(cleanText);
+    } catch (error) {
+      busyRef.current = false;
+      if (activeRef.current) {
+        setErrorText(error instanceof Error ? error.message : "Unable to process the voice response.");
+      }
+    }
+  };
+
+  const connectVoiceSocket = (): Promise<boolean> => new Promise((resolve) => {
+    const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const socket = new WebSocket(`${protocol}//${window.location.host}/ws/voice`);
+    voiceSocketRef.current = socket;
+    let settled = false;
+
+    const finish = (connected: boolean) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timeout);
+      resolve(connected);
+    };
+
+    const timeout = window.setTimeout(() => finish(false), 15000);
+    socket.onmessage = (event: MessageEvent) => {
+      if (typeof event.data !== "string") return;
+      let payload: { type?: string; text?: string; message?: string };
+      try {
+        payload = JSON.parse(event.data) as { type?: string; text?: string; message?: string };
+      } catch {
+        return;
+      }
+
+      if (payload.type === "ready") {
+        finish(true);
+      } else if (payload.type === "interruption") {
+        if (assistantSpeakingRef.current) stopAssistantSpeech();
+      } else if (payload.type === "transcript" && payload.text) {
+        void processRecognizedTranscript(payload.text);
+      } else if (payload.type === "error") {
+        setErrorText(payload.message || "Voice activity processing failed.");
+      }
+    };
+    socket.onerror = () => finish(false);
+    socket.onclose = () => {
+      if (voiceSocketRef.current === socket) voiceSocketRef.current = null;
+      finish(false);
+    };
+  });
+
   const startMicrophoneCapture = async (stream: MediaStream) => {
     const audioContext = new AudioContext();
     audioContextRef.current = audioContext;
@@ -483,6 +695,17 @@ export default function App() {
       }
 
       const samples = event.inputBuffer.getChannelData(0);
+      const voiceSocket = voiceSocketRef.current;
+      if (voiceSocket?.readyState === WebSocket.OPEN) {
+        const pcm = floatToPcm16(samples, audioContext.sampleRate);
+        if (pcm.length > 0) {
+          const pcmFrame = new ArrayBuffer(pcm.byteLength);
+          new Uint8Array(pcmFrame).set(pcm);
+          voiceSocket.send(pcmFrame);
+        }
+        return;
+      }
+
       let sumSquares = 0;
       for (let index = 0; index < samples.length; index += 1) {
         sumSquares += samples[index] * samples[index];
@@ -645,11 +868,22 @@ export default function App() {
         throw new Error("Microphone access requires localhost or a secure HTTPS connection.");
       }
 
+      // Create and resume output audio while the Start button still carries
+      // browser user activation; creating it after network requests can mute TTS.
+      playbackContextRef.current = new AudioContext();
+      await playbackContextRef.current.resume();
+
       const microphoneStream = await requestMicrophone();
       microphoneStreamRef.current = microphoneStream;
       activeRef.current = true;
-      await startMicrophoneCapture(microphoneStream);
       setSessionState("starting-assistant");
+
+      const vadReady = await connectVoiceSocket();
+      if (!vadReady) {
+        closeWebSocket(voiceSocketRef.current, "Pipecat VAD unavailable; using browser fallback");
+        voiceSocketRef.current = null;
+      }
+      await startMicrophoneCapture(microphoneStream);
 
       const greeting = await requestAssistantReply([]);
       if (!activeRef.current) return;
@@ -667,6 +901,7 @@ export default function App() {
   };
 
   const disconnect = (conversationEnded = false) => {
+    speechGenerationRef.current += 1;
     activeRef.current = false;
     busyRef.current = false;
     assistantSpeakingRef.current = false;
@@ -683,6 +918,14 @@ export default function App() {
       source.disconnect();
     }
     ttsSourcesRef.current.clear();
+    if (voiceSocketRef.current?.readyState === WebSocket.OPEN) {
+      voiceSocketRef.current.send(JSON.stringify({ type: "end_session" }));
+    }
+    closeWebSocket(voiceSocketRef.current);
+    voiceSocketRef.current = null;
+    if (ttsSocketRef.current?.readyState === WebSocket.OPEN) {
+      ttsSocketRef.current.send(JSON.stringify({ type: "cancel" }));
+    }
     closeWebSocket(ttsSocketRef.current);
     ttsSocketRef.current = null;
     ttsReadyRef.current = null;
@@ -712,11 +955,20 @@ export default function App() {
   };
 
   useEffect(() => () => {
+    speechGenerationRef.current += 1;
     activeRef.current = false;
     assistantSpeakingRef.current = false;
     readyCancelRef.current?.();
     readyCancelRef.current = null;
     stopMicrophoneCapture();
+    if (voiceSocketRef.current?.readyState === WebSocket.OPEN) {
+      voiceSocketRef.current.send(JSON.stringify({ type: "end_session" }));
+    }
+    closeWebSocket(voiceSocketRef.current);
+    voiceSocketRef.current = null;
+    if (ttsSocketRef.current?.readyState === WebSocket.OPEN) {
+      ttsSocketRef.current.send(JSON.stringify({ type: "cancel" }));
+    }
     closeWebSocket(ttsSocketRef.current);
     ttsSocketRef.current = null;
     ttsReadyRef.current = null;
