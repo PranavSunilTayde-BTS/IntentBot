@@ -111,7 +111,7 @@ class Settings:
             and self.azure_speech_region.casefold() in UNSUPPORTED_AZURE_SPEECH_REGIONS
         ):
             raise RuntimeError(
-                f"Azure Speech does not support standalone Speech processing in region "
+                f"Azure Speech does not support Speech processing in region "
                 f"'{self.azure_speech_region}'. Create a standalone Azure Speech resource "
                 "in a supported region, then set AZURE_SPEECH_KEY and AZURE_SPEECH_REGION "
                 "to that resource's matching credentials."

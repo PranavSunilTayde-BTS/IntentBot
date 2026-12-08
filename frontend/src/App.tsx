@@ -2,7 +2,6 @@ import {
   useEffect,
   useRef,
   useState,
-  type MutableRefObject,
 } from "react";
 import { Headphones, LoaderCircle, Mic, MicOff, Phone, ShieldCheck, Sparkles, Volume2 } from "lucide-react";
 
@@ -14,8 +13,28 @@ type ChatTurn = { role: ChatRole; content: string };
 type AssistantReply = { reply: string; end_call: boolean };
 const TARGET_SAMPLE_RATE = 16000;
 const SPEECH_RMS_THRESHOLD = 0.012;
+const INTERRUPTION_RMS_THRESHOLD = 0.02;
+const INTERRUPTION_NOISE_MULTIPLIER = 3;
+const INTERRUPTION_MIN_SPEECH_SAMPLES = TARGET_SAMPLE_RATE * 0.5;
+const INTERRUPTION_MAX_GAP_SAMPLES = TARGET_SAMPLE_RATE * 0.12;
 const SILENCE_DURATION_SAMPLES = TARGET_SAMPLE_RATE * 0.8;
 const MAX_UTTERANCE_SAMPLES = TARGET_SAMPLE_RATE * 20;
+
+function closeWebSocket(socket: WebSocket | null, reason?: string) {
+  if (!socket) return;
+
+  const close = () => {
+    if (socket.readyState === WebSocket.OPEN) {
+      socket.close(1000, reason);
+    }
+  };
+
+  if (socket.readyState === WebSocket.CONNECTING) {
+    socket.addEventListener("open", close, { once: true });
+  } else {
+    close();
+  }
+}
 
 const stateLabels: Record<SessionState, string> = {
   idle: "Ready when you are",
@@ -36,7 +55,13 @@ function requestMicrophone(): Promise<MediaStream> {
       reject(new Error("Microphone permission is still pending. Allow microphone access in your browser and try again."));
     }, 30000);
 
-    navigator.mediaDevices.getUserMedia({ audio: true }).then(
+    navigator.mediaDevices.getUserMedia({
+      audio: {
+        echoCancellation: { ideal: true },
+        noiseSuppression: { ideal: true },
+        autoGainControl: { ideal: true },
+      },
+    }).then(
       (stream) => {
         window.clearTimeout(timer);
         if (timedOut) {
@@ -109,6 +134,9 @@ function createTtsSocket(
   readyRef: React.MutableRefObject<Promise<void> | null>,
   playbackContextRef: React.MutableRefObject<AudioContext | null>,
   nextPlayTimeRef: React.MutableRefObject<number>,
+  ttsSourcesRef: React.MutableRefObject<Set<AudioBufferSourceNode>>,
+  assistantSpeakingRef: React.MutableRefObject<boolean>,
+  readyCancelRef: React.MutableRefObject<(() => void) | null>,
   pendingSpeechRef: React.MutableRefObject<{
     resolve: () => void;
     reject: (error: Error) => void;
@@ -128,10 +156,19 @@ function createTtsSocket(
   socketRef.current = socket;
 
   const readyPromise = new Promise<void>((resolve, reject) => {
+    let readySettled = false;
+    const cancelReady = () => {
+      if (readySettled) return;
+      readySettled = true;
+      reject(new Error("TTS WebSocket connection was cancelled."));
+    };
+    readyCancelRef.current = cancelReady;
 
     socket.onmessage = (event: MessageEvent) => {
+      if (socketRef.current !== socket) return;
 
       if (event.data instanceof ArrayBuffer) {
+        if (!assistantSpeakingRef.current) return;
         const context = playbackContextRef.current;
 
         if (!context) return;
@@ -156,6 +193,11 @@ function createTtsSocket(
         const source = context.createBufferSource();
         source.buffer = audioBuffer;
         source.connect(context.destination);
+        ttsSourcesRef.current.add(source);
+        source.onended = () => {
+          ttsSourcesRef.current.delete(source);
+          source.disconnect();
+        };
 
         const startAt = Math.max(
           nextPlayTimeRef.current,
@@ -171,7 +213,10 @@ function createTtsSocket(
       const message = JSON.parse(event.data as string);
 
       if (message.type === "ready") {
-        resolve();
+        if (!readySettled) {
+          readySettled = true;
+          resolve();
+        }
       }
 
       if (message.type === "done") {
@@ -192,19 +237,27 @@ function createTtsSocket(
     };
 
     socket.onerror = () => {
+      if (socketRef.current !== socket) return;
       const error = new Error("TTS WebSocket connection failed.");
 
       if (pendingSpeechRef.current) {
         pendingSpeechRef.current.reject(error);
         pendingSpeechRef.current = null;
       }
-
-      reject(error);
+      if (!readySettled) {
+        readySettled = true;
+        reject(error);
+      }
     };
 
     socket.onclose = () => {
+      if (socketRef.current !== socket) return;
       const error = new Error("TTS WebSocket disconnected.");
 
+      if (!readySettled) {
+        readySettled = true;
+        reject(error);
+      }
       if (pendingSpeechRef.current) {
         pendingSpeechRef.current.reject(error);
         pendingSpeechRef.current = null;
@@ -212,6 +265,9 @@ function createTtsSocket(
 
       socketRef.current = null;
       readyRef.current = null;
+      if (readyCancelRef.current === cancelReady) {
+        readyCancelRef.current = null;
+      }
     };
   });
 
@@ -229,6 +285,13 @@ export default function App() {
   const ttsReadyRef = useRef<Promise<void> | null>(null);
   const playbackContextRef = useRef<AudioContext | null>(null);
   const nextPlayTimeRef = useRef(0);
+  const ttsSourcesRef = useRef(new Set<AudioBufferSourceNode>());
+  const assistantSpeakingRef = useRef(false);
+  const readyCancelRef = useRef<(() => void) | null>(null);
+  const interruptionCandidateChunksRef = useRef<Uint8Array[]>([]);
+  const interruptionCandidateSamplesRef = useRef(0);
+  const interruptionCandidateGapSamplesRef = useRef(0);
+  const noiseFloorRef = useRef(0);
   const pendingSpeechRef = useRef<{
     resolve: () => void;
     reject: (error: Error) => void;
@@ -259,6 +322,35 @@ export default function App() {
     utteranceSamplesRef.current = 0;
     silenceSamplesRef.current = 0;
     speechStartedRef.current = false;
+    interruptionCandidateChunksRef.current = [];
+    interruptionCandidateSamplesRef.current = 0;
+    interruptionCandidateGapSamplesRef.current = 0;
+  };
+  const stopAssistantSpeech = () => {
+    if (!assistantSpeakingRef.current) return;
+    assistantSpeakingRef.current = false;
+    busyRef.current = false;
+
+    for (const source of ttsSourcesRef.current) {
+      try {
+        source.stop();
+      } catch {
+        // The source may have ended between scheduling and interruption.
+      }
+      source.disconnect();
+    }
+    ttsSourcesRef.current.clear();
+
+    const playbackContext = playbackContextRef.current;
+    nextPlayTimeRef.current = playbackContext?.currentTime ?? 0;
+    pendingSpeechRef.current?.resolve();
+    pendingSpeechRef.current = null;
+
+    const socket = ttsSocketRef.current;
+    ttsSocketRef.current = null;
+    ttsReadyRef.current = null;
+    readyCancelRef.current = null;
+    closeWebSocket(socket, "Speech interrupted");
   };
   const speakAndResume = async (
   text: string,
@@ -266,6 +358,7 @@ export default function App() {
 ) => {
   try {
     await streamAzureSpeech(text);
+    assistantSpeakingRef.current = false;
 
     if (endCallAfterPlayback) {
       disconnect(true);
@@ -273,6 +366,8 @@ export default function App() {
       busyRef.current = false;
     }
   } catch (error) {
+    assistantSpeakingRef.current = false;
+    if (!activeRef.current) return;
     setErrorText(
       error instanceof Error
         ? error.message
@@ -299,6 +394,9 @@ export default function App() {
     ttsReadyRef,
     playbackContextRef,
     nextPlayTimeRef,
+    ttsSourcesRef,
+    assistantSpeakingRef,
+    readyCancelRef,
     pendingSpeechRef,
   );
 
@@ -307,6 +405,7 @@ export default function App() {
   }
 
   nextPlayTimeRef.current = context.currentTime + 0.25;
+  assistantSpeakingRef.current = true;
 
   await new Promise<void>((resolve, reject) => {
     pendingSpeechRef.current = { resolve, reject };
@@ -321,6 +420,8 @@ export default function App() {
       reject(error instanceof Error ? error : new Error("Unable to send TTS request."));
     }
   });
+
+  if (!assistantSpeakingRef.current) return;
 
   // Wait for the final scheduled audio chunk to finish playing.
   const remainingMs = Math.max(
@@ -376,7 +477,7 @@ export default function App() {
     silentGain.gain.value = 0;
 
     processor.onaudioprocess = (event) => {
-      if (!activeRef.current || mutedRef.current || busyRef.current) {
+      if (!activeRef.current || mutedRef.current) {
         resetUtterance();
         return;
       }
@@ -387,17 +488,101 @@ export default function App() {
         sumSquares += samples[index] * samples[index];
       }
       const rms = Math.sqrt(sumSquares / samples.length);
-      const voiced = rms >= SPEECH_RMS_THRESHOLD;
+      let alreadyCaptured = false;
+      const pcmSampleCount = Math.floor(
+        samples.length / (audioContext.sampleRate / TARGET_SAMPLE_RATE),
+      );
+      if (
+        !assistantSpeakingRef.current &&
+        !speechStartedRef.current &&
+        !busyRef.current
+      ) {
+        const noiseFloor = noiseFloorRef.current;
+        if (noiseFloor === 0 || rms < noiseFloor * 1.5) {
+          noiseFloorRef.current = noiseFloor === 0
+            ? rms
+            : noiseFloor * 0.95 + rms * 0.05;
+        }
+      }
+
+      if (assistantSpeakingRef.current && !speechStartedRef.current) {
+        let zeroCrossings = 0;
+        for (let index = 1; index < samples.length; index += 1) {
+          if ((samples[index - 1] < 0 && samples[index] >= 0) ||
+              (samples[index - 1] >= 0 && samples[index] < 0)) {
+            zeroCrossings += 1;
+          }
+        }
+        const crossingRate = zeroCrossings / samples.length;
+        const interruptionThreshold = Math.max(
+          INTERRUPTION_RMS_THRESHOLD,
+          noiseFloorRef.current * INTERRUPTION_NOISE_MULTIPLIER,
+        );
+        const interruptionVoiced =
+          rms >= interruptionThreshold &&
+          crossingRate >= 0.005 &&
+          crossingRate <= 0.35;
+
+        if (interruptionVoiced) {
+          const pcm = floatToPcm16(samples, audioContext.sampleRate);
+          if (pcm.length) {
+            interruptionCandidateChunksRef.current.push(pcm);
+            interruptionCandidateSamplesRef.current += pcm.length / 2;
+          }
+          interruptionCandidateGapSamplesRef.current = 0;
+          if (interruptionCandidateSamplesRef.current < INTERRUPTION_MIN_SPEECH_SAMPLES) {
+            return;
+          }
+
+          utteranceChunksRef.current = interruptionCandidateChunksRef.current;
+          utteranceBytesRef.current = utteranceChunksRef.current.reduce(
+            (total, chunk) => total + chunk.length,
+            0,
+          );
+          utteranceSamplesRef.current = interruptionCandidateSamplesRef.current;
+          interruptionCandidateChunksRef.current = [];
+          interruptionCandidateSamplesRef.current = 0;
+          interruptionCandidateGapSamplesRef.current = 0;
+          speechStartedRef.current = true;
+          stopAssistantSpeech();
+          alreadyCaptured = true;
+        } else {
+          if (interruptionCandidateSamplesRef.current === 0) return;
+          interruptionCandidateGapSamplesRef.current += pcmSampleCount;
+          if (
+            interruptionCandidateGapSamplesRef.current >
+            INTERRUPTION_MAX_GAP_SAMPLES
+          ) {
+            interruptionCandidateChunksRef.current = [];
+            interruptionCandidateSamplesRef.current = 0;
+            interruptionCandidateGapSamplesRef.current = 0;
+            return;
+          }
+        }
+      } else if (busyRef.current && !speechStartedRef.current) {
+        resetUtterance();
+        return;
+      }
+
+      const speechThreshold = Math.max(
+        SPEECH_RMS_THRESHOLD,
+        noiseFloorRef.current * INTERRUPTION_NOISE_MULTIPLIER,
+      );
+      const voiced = rms >= speechThreshold;
       if (!voiced && !speechStartedRef.current) return;
 
-      speechStartedRef.current = true;
-      const pcm = floatToPcm16(samples, audioContext.sampleRate);
-      if (pcm.length) {
-        utteranceChunksRef.current.push(pcm);
-        utteranceBytesRef.current += pcm.length;
-        utteranceSamplesRef.current += pcm.length / 2;
+      if (!alreadyCaptured) {
+        speechStartedRef.current = true;
+        const pcm = floatToPcm16(samples, audioContext.sampleRate);
+        if (pcm.length) {
+          utteranceChunksRef.current.push(pcm);
+          utteranceBytesRef.current += pcm.length;
+          utteranceSamplesRef.current += pcm.length / 2;
+        }
       }
-      silenceSamplesRef.current = voiced ? 0 : silenceSamplesRef.current + pcm.length / 2;
+      silenceSamplesRef.current = voiced
+        ? 0
+        : silenceSamplesRef.current + pcmSampleCount;
 
       if (
         silenceSamplesRef.current >= SILENCE_DURATION_SAMPLES ||
@@ -438,6 +623,7 @@ export default function App() {
     silentGainRef.current = null;
     microphoneStreamRef.current?.getTracks().forEach((track) => track.stop());
     microphoneStreamRef.current = null;
+    noiseFloorRef.current = 0;
     if (audioContextRef.current && audioContextRef.current.state !== "closed") {
       void audioContextRef.current.close();
     }
@@ -481,10 +667,26 @@ export default function App() {
   };
 
   const disconnect = (conversationEnded = false) => {
-    ttsSocketRef.current?.close();
+    activeRef.current = false;
+    busyRef.current = false;
+    assistantSpeakingRef.current = false;
+    readyCancelRef.current?.();
+    readyCancelRef.current = null;
+    pendingSpeechRef.current?.resolve();
+    pendingSpeechRef.current = null;
+    for (const source of ttsSourcesRef.current) {
+      try {
+        source.stop();
+      } catch {
+        // The source may have ended between scheduling and disconnect.
+      }
+      source.disconnect();
+    }
+    ttsSourcesRef.current.clear();
+    closeWebSocket(ttsSocketRef.current);
     ttsSocketRef.current = null;
     ttsReadyRef.current = null;
-    pendingSpeechRef.current = null;
+    stopMicrophoneCapture();
 
     if (
       playbackContextRef.current &&
@@ -495,7 +697,9 @@ export default function App() {
 
     playbackContextRef.current = null;
     nextPlayTimeRef.current = 0;
-  }
+    setErrorText("");
+    setSessionState(conversationEnded ? "ended" : "idle");
+  };
 
   const toggleMute = () => {
     const nextMuted = !muted;
@@ -508,10 +712,24 @@ export default function App() {
   };
 
   useEffect(() => () => {
-    ttsSocketRef.current?.close();
+    activeRef.current = false;
+    assistantSpeakingRef.current = false;
+    readyCancelRef.current?.();
+    readyCancelRef.current = null;
+    stopMicrophoneCapture();
+    closeWebSocket(ttsSocketRef.current);
     ttsSocketRef.current = null;
     ttsReadyRef.current = null;
     pendingSpeechRef.current = null;
+    for (const source of ttsSourcesRef.current) {
+      try {
+        source.stop();
+      } catch {
+        // The source may have ended during cleanup.
+      }
+      source.disconnect();
+    }
+    ttsSourcesRef.current.clear();
 
     if (
       playbackContextRef.current &&
