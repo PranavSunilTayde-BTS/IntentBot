@@ -868,10 +868,20 @@ def test_streaming_tts_sends_custom_endpoint_audio_in_chunks(monkeypatch) -> Non
     import app.speech as speech_module
 
     audio = b"\x00\x00" * 5000
+
+    class FakeSynthesizer:
+        def speak_text_async(self, _text):
+            return SimpleNamespace(
+                get=lambda: SimpleNamespace(
+                    reason=speech_module.speechsdk.ResultReason.SynthesizingAudioCompleted,
+                    audio_data=audio,
+                )
+            )
+
     monkeypatch.setattr(
         speech_module,
-        "_synthesize_endpoint_pcm",
-        lambda _text, _settings: audio,
+        "_create_endpoint_pcm_synthesizer",
+        lambda _settings: FakeSynthesizer(),
     )
 
     class FakeWebSocket:

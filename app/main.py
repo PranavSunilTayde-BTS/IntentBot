@@ -1,5 +1,7 @@
 """FastAPI application and Azure OpenAI chat endpoint."""
 
+import asyncio
+import json
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Literal, Optional
@@ -19,6 +21,7 @@ from app.speech import (
     StreamingAzureTTS,
     synthesize_azure_speech,
     transcribe_azure_speech,
+    PipecatVADSession,
 )
 from rag.chain import answer_question, classify_customer_message
 
@@ -92,6 +95,25 @@ def create_app(settings: Settings = None) -> FastAPI:
     async def tts_websocket(websocket: WebSocket):
         await websocket.accept()
         tts_session: StreamingAzureTTS | None = None
+        speak_task: asyncio.Task | None = None
+
+        async def speak_safely(text: str) -> None:
+            assert tts_session is not None
+            try:
+                await tts_session.speak(text, websocket)
+            except asyncio.CancelledError:
+                return
+            except WebSocketDisconnect:
+                return
+            except Exception as error:
+                logger.error("TTS WebSocket synthesis failed: {}", type(error).__name__)
+                try:
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": "Assistant speech could not be generated. Please try again.",
+                    })
+                except Exception:
+                    return
 
         try:
             tts_session = StreamingAzureTTS(active_settings)
@@ -100,11 +122,27 @@ def create_app(settings: Settings = None) -> FastAPI:
             await websocket.send_json({"type": "ready"})
             while True:
                 data = await websocket.receive_json()
-                if data.get("type") == "speak":
-                    await tts_session.speak(data.get("text", ""), websocket)
+                command = data.get("type")
+                if command == "cancel":
+                    if speak_task and not speak_task.done():
+                        await tts_session.interrupt()
+                        speak_task.cancel()
+                        await asyncio.gather(speak_task, return_exceptions=True)
+                    continue
+
+                if command == "speak":
+                    if speak_task and not speak_task.done():
+                        await tts_session.interrupt()
+                        speak_task.cancel()
+                        await asyncio.gather(speak_task, return_exceptions=True)
+                    speak_task = asyncio.create_task(
+                        speak_safely(str(data.get("text", "")))
+                    )
 
         except WebSocketDisconnect:
             logger.debug("TTS WebSocket client disconnected")
+            if tts_session:
+                await tts_session.interrupt()
 
         except Exception as exc:
             logger.exception("TTS WebSocket error: {}", exc)
@@ -122,8 +160,23 @@ def create_app(settings: Settings = None) -> FastAPI:
                 logger.debug("Could not send TTS error to disconnected client")
 
         finally:
-            if tts_session:
-                await tts_session.close()
+            async def cleanup_tts_session() -> None:
+                if speak_task and not speak_task.done():
+                    speak_task.cancel()
+                    await asyncio.gather(speak_task, return_exceptions=True)
+                if tts_session:
+                    await tts_session.close()
+
+            cleanup_task = asyncio.create_task(cleanup_tts_session())
+            try:
+                await asyncio.shield(cleanup_task)
+            except asyncio.CancelledError:
+                while not cleanup_task.done():
+                    try:
+                        await asyncio.shield(cleanup_task)
+                    except asyncio.CancelledError:
+                        continue
+                raise
 
     @app.get("/healthz", tags=["operations"])
     async def liveness() -> dict:
@@ -258,6 +311,107 @@ def create_app(settings: Settings = None) -> FastAPI:
                 logger.error("Azure Speech STT request failed ({})", type(error).__name__)
                 detail = "Azure Speech could not transcribe audio. Check the backend log and verify the speech resource region."
             raise HTTPException(status_code=502, detail=detail) from None
+
+    @app.websocket("/ws/voice")
+    async def voice_websocket(websocket: WebSocket) -> None:
+        await websocket.accept()
+        session: PipecatVADSession | None = None
+        event_task: asyncio.Task | None = None
+        transcription_tasks: set[asyncio.Task] = set()
+        send_lock = asyncio.Lock()
+
+        async def send_event(payload: dict) -> None:
+            async with send_lock:
+                await websocket.send_json(payload)
+
+        async def transcribe_utterance(audio: bytes) -> None:
+            try:
+                text = await transcribe_azure_speech(audio, active_settings)
+                if text:
+                    await send_event({"type": "transcript", "text": text})
+            except WebSocketDisconnect:
+                raise
+            except Exception as error:
+                logger.warning("Pipecat VAD utterance transcription failed: {}", type(error).__name__)
+                try:
+                    await send_event({"type": "error", "message": "Speech could not be transcribed."})
+                except WebSocketDisconnect:
+                    return
+
+        async def forward_vad_events() -> None:
+            assert session is not None
+            while True:
+                event = await session.events.get()
+                if event["type"] == "utterance":
+                    task = asyncio.create_task(transcribe_utterance(event["audio"]))
+                    transcription_tasks.add(task)
+                    task.add_done_callback(transcription_tasks.discard)
+                else:
+                    await send_event({"type": event["type"]})
+
+        try:
+            session = PipecatVADSession()
+            await session.start()
+            await send_event({"type": "ready", "vad": "pipecat-silero"})
+            event_task = asyncio.create_task(forward_vad_events())
+
+            while True:
+                message = await websocket.receive()
+                if message["type"] == "websocket.disconnect":
+                    break
+
+                if message.get("bytes") is not None:
+                    pcm = message["bytes"]
+                    if len(pcm) > 64_000:
+                        await send_event({"type": "error", "message": "Audio frame exceeds the 64 KB limit."})
+                        await websocket.close(code=1009)
+                        break
+                    if len(pcm) % 2:
+                        await send_event({"type": "error", "message": "Audio must contain complete 16-bit PCM samples."})
+                        await websocket.close(code=1003)
+                        break
+                    await session.push_audio(pcm)
+                elif message.get("text"):
+                    try:
+                        command = json.loads(message["text"])
+                    except json.JSONDecodeError:
+                        await send_event({"type": "error", "message": "Invalid voice-session command."})
+                        continue
+
+                    if command.get("type") == "assistant_speaking":
+                        session.set_assistant_speaking(bool(command.get("speaking")))
+                    elif command.get("type") == "end_session":
+                        break
+        except WebSocketDisconnect:
+            logger.debug("Pipecat voice client disconnected")
+        except Exception as error:
+            logger.exception("Pipecat voice session failed: {}", error)
+            try:
+                await send_event({"type": "error", "message": "Pipecat voice session failed to start or process audio."})
+            except WebSocketDisconnect:
+                pass
+        finally:
+            async def cleanup_voice_session() -> None:
+                if event_task:
+                    event_task.cancel()
+                    await asyncio.gather(event_task, return_exceptions=True)
+                for task in tuple(transcription_tasks):
+                    task.cancel()
+                if transcription_tasks:
+                    await asyncio.gather(*transcription_tasks, return_exceptions=True)
+                if session:
+                    await session.close()
+
+            cleanup_task = asyncio.create_task(cleanup_voice_session())
+            try:
+                await asyncio.shield(cleanup_task)
+            except asyncio.CancelledError:
+                while not cleanup_task.done():
+                    try:
+                        await asyncio.shield(cleanup_task)
+                    except asyncio.CancelledError:
+                        continue
+                raise
 
     frontend_dist = Path(__file__).resolve().parent.parent / "frontend" / "dist"
     if frontend_dist.is_dir():

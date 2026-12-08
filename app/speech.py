@@ -8,15 +8,24 @@ import numpy as np
 from loguru import logger
 
 import azure.cognitiveservices.speech as speechsdk
+from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.audio.vad.vad_analyzer import VADParams
 from pipecat.frames.frames import (
+    EndFrame,
     ErrorFrame,
     Frame,
+    InputAudioRawFrame,
+    InterruptionFrame,
+    TTSStoppedFrame,
     TTSAudioRawFrame,
     TTSSpeakFrame,
+    VADUserStartedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineParams, PipelineTask
+from pipecat.processors.audio.vad_processor import VADProcessor
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.azure.tts import AzureTTSService
 from pipecat.transcriptions.language import Language
@@ -275,6 +284,16 @@ def _synthesize_with_endpoint(text: str, settings: Settings) -> bytes:
 
 
 def _synthesize_endpoint_pcm(text: str, settings: Settings) -> bytes:
+    synthesizer = _create_endpoint_pcm_synthesizer(settings)
+    result = synthesizer.speak_text_async(text).get()
+    if result.reason == speechsdk.ResultReason.SynthesizingAudioCompleted:
+        return result.audio_data
+
+    details = result.cancellation_details.error_details
+    raise RuntimeError(f"Azure Speech TTS synthesis failed: {details or 'request canceled'}")
+
+
+def _create_endpoint_pcm_synthesizer(settings: Settings):
     speech_config = speechsdk.SpeechConfig(
         subscription=settings.azure_speech_key,
         endpoint=settings.azure_speech_endpoint,
@@ -283,16 +302,10 @@ def _synthesize_endpoint_pcm(text: str, settings: Settings) -> bytes:
     speech_config.set_speech_synthesis_output_format(
         speechsdk.SpeechSynthesisOutputFormat.Raw24Khz16BitMonoPcm
     )
-    synthesizer = speechsdk.SpeechSynthesizer(
+    return speechsdk.SpeechSynthesizer(
         speech_config=speech_config,
         audio_config=None,
     )
-    result = synthesizer.speak_text_async(text).get()
-    if result.reason == speechsdk.ResultReason.SynthesizingAudioCompleted:
-        return result.audio_data
-
-    details = result.cancellation_details.error_details
-    raise RuntimeError(f"Azure Speech TTS synthesis failed: {details or 'request canceled'}")
 
 
 async def _synthesize_with_pipecat(text: str, settings: Settings) -> bytes:
@@ -408,6 +421,7 @@ class WebSocketAudioCollector(FrameProcessor):
     def __init__(self):
         super().__init__(name="WebSocketAudioCollector")
         self.audio_queue = asyncio.Queue()
+        self.stopped_event = asyncio.Event()
 
     async def process_frame(self, frame, direction):
         await super().process_frame(frame, direction)
@@ -419,12 +433,14 @@ class WebSocketAudioCollector(FrameProcessor):
 
             elif isinstance(frame, TTSStoppedFrame):
                 self.audio_queue.put_nowait(None)
+                self.stopped_event.set()
 
             elif isinstance(frame, ErrorFrame):
                 self.audio_queue.put_nowait(
                     RuntimeError(str(frame.error))
                 )
                 self.audio_queue.put_nowait(None)
+                self.stopped_event.set()
 
         await self.push_frame(frame, direction)
 
@@ -434,6 +450,8 @@ class StreamingAzureTTS:
     def __init__(self, settings):
         self.settings = settings
         self.endpoint_synthesis = bool(settings.azure_speech_endpoint)
+        self.endpoint_synthesizer = None
+        self.synthesis_active = False
         self.collector = None
         self.tts = None
         self.pipeline = None
@@ -442,6 +460,9 @@ class StreamingAzureTTS:
         self.runner_task = None
         self.started = asyncio.Event()
         self.lock = asyncio.Lock()
+        self.generation = 0
+        self.cancelled = False
+        self.closed = False
         if not self.endpoint_synthesis:
             self.collector = WebSocketAudioCollector()
             self.tts = self._create_tts()
@@ -449,6 +470,7 @@ class StreamingAzureTTS:
             self.task = PipelineTask(
                 self.pipeline,
                 params=PipelineParams(
+                    allow_interruptions=True,
                     audio_out_sample_rate=24000,
                     enable_metrics=False,
                     enable_usage_metrics=False,
@@ -469,7 +491,7 @@ class StreamingAzureTTS:
                 "AZURE_SPEECH_REGION is required for streaming Azure TTS"
             )
 
-        return AzureTTSService(
+        tts = AzureTTSService(
             api_key=self.settings.azure_speech_key,
             region=self.settings.azure_speech_region,
             settings=AzureTTSService.Settings(
@@ -478,6 +500,16 @@ class StreamingAzureTTS:
             ),
             sample_rate=24000,
         )
+
+        handle_interruption = getattr(tts, "_handle_interruption", None)
+        collector = getattr(self, "collector", None)
+        if callable(handle_interruption) and collector is not None:
+            async def handle_and_signal_interruption(frame, direction) -> None:
+                await handle_interruption(frame, direction)
+                collector.stopped_event.set()
+
+            tts._handle_interruption = handle_and_signal_interruption
+        return tts
 
 
     async def start(self):
@@ -497,33 +529,84 @@ class StreamingAzureTTS:
             timeout=15,
         )
 
+    async def interrupt(self) -> None:
+        """Stop active synthesis through Pipecat's interruption frame."""
+        self.generation += 1
+        self.cancelled = True
+        endpoint_synthesizer = getattr(self, "endpoint_synthesizer", None)
+        if endpoint_synthesizer is not None:
+            try:
+                stop_result = endpoint_synthesizer.stop_speaking_async()
+                await asyncio.to_thread(stop_result.get)
+            except Exception as error:
+                logger.debug("Endpoint TTS stop returned {}", type(error).__name__)
+        if self.task and self.runner_task and not self.runner_task.done():
+            if self.synthesis_active:
+                await self.task.queue_frame(InterruptionFrame())
+                try:
+                    await asyncio.wait_for(
+                        self.collector.stopped_event.wait(),
+                        timeout=5,
+                    )
+                except asyncio.TimeoutError as error:
+                    raise RuntimeError(
+                        "Pipecat TTS did not stop after an interruption"
+                    ) from error
+                self.synthesis_active = False
+
+    def _generation_is_active(self, generation: int) -> bool:
+        return not self.closed and not self.cancelled and generation == self.generation
+
     async def speak(self, text, websocket):
 
         if not text or not text.strip():
             return
 
         async with self.lock:
+            self.generation += 1
+            generation = self.generation
+            self.cancelled = False
+
             if self.endpoint_synthesis:
+                synthesizer = None
                 try:
-                    audio = await asyncio.to_thread(
-                        _synthesize_endpoint_pcm,
-                        text.strip(),
-                        self.settings,
-                    )
+                    synthesizer = _create_endpoint_pcm_synthesizer(self.settings)
+                    self.endpoint_synthesizer = synthesizer
+                    result = synthesizer.speak_text_async(text.strip())
+                    result = await asyncio.to_thread(result.get)
+                    if not self._generation_is_active(generation):
+                        return
+                    if result.reason != speechsdk.ResultReason.SynthesizingAudioCompleted:
+                        details = result.cancellation_details.error_details
+                        raise RuntimeError(
+                            f"Azure Speech TTS synthesis failed: {details or 'request canceled'}"
+                        )
+                    audio = result.audio_data
                     for offset in range(0, len(audio), 8192):
+                        if not self._generation_is_active(generation):
+                            return
                         await websocket.send_bytes(audio[offset:offset + 8192])
-                    await websocket.send_json({"type": "done"})
+                    if self._generation_is_active(generation):
+                        await websocket.send_json({"type": "done"})
+                except asyncio.CancelledError:
+                    return
                 except Exception as exc:
-                    await websocket.send_json({
-                        "type": "error",
-                        "message": str(exc),
-                    })
+                    if self._generation_is_active(generation):
+                        await websocket.send_json({
+                            "type": "error",
+                            "message": str(exc),
+                        })
                     raise
+                finally:
+                    if self.endpoint_synthesizer is synthesizer:
+                        self.endpoint_synthesizer = None
                 return
 
             # Create a fresh queue for this response.
             self.collector.audio_queue = asyncio.Queue()
+            self.collector.stopped_event.clear()
             audio_queue = self.collector.audio_queue
+            self.synthesis_active = True
 
             await self.task.queue_frame(
                 TTSSpeakFrame(text.strip())
@@ -531,6 +614,8 @@ class StreamingAzureTTS:
 
             try:
                 while True:
+                    if not self._generation_is_active(generation):
+                        return
 
                     item = await asyncio.wait_for(
                         audio_queue.get(),
@@ -539,29 +624,50 @@ class StreamingAzureTTS:
 
                     # TTS response completed.
                     if item is None:
+                        self.synthesis_active = False
                         break
 
                     # Propagate TTS errors.
                     if isinstance(item, Exception):
                         raise item
 
+                    if not self._generation_is_active(generation):
+                        return
+
                     # Send raw PCM audio immediately.
                     await websocket.send_bytes(item)
 
-                await websocket.send_json({
-                    "type": "done"
-                })
+                if self._generation_is_active(generation):
+                    await websocket.send_json({"type": "done"})
+
+            except asyncio.CancelledError:
+                return
 
             except Exception as exc:
-
-                await websocket.send_json({
-                    "type": "error",
-                    "message": str(exc),
-                })
-
+                self.synthesis_active = False
+                if self._generation_is_active(generation):
+                    try:
+                        await websocket.send_json({
+                            "type": "error",
+                            "message": str(exc),
+                        })
+                    except Exception:
+                        logger.debug("Unable to send TTS error to client")
                 raise
 
     async def close(self):
+
+        self.closed = True
+        self.cancelled = True
+        self.generation += 1
+
+        endpoint_synthesizer = getattr(self, "endpoint_synthesizer", None)
+        if endpoint_synthesizer is not None:
+            try:
+                stop_result = endpoint_synthesizer.stop_speaking_async()
+                await asyncio.to_thread(stop_result.get)
+            except Exception as error:
+                logger.debug("Endpoint TTS close returned {}", type(error).__name__)
 
         if self.task and self.runner_task and not self.runner_task.done():
 
@@ -580,3 +686,123 @@ class StreamingAzureTTS:
                     self.runner_task,
                     return_exceptions=True,
                 )
+
+
+class VoiceActivityCollector(FrameProcessor):
+    """Collect utterances and emit Pipecat VAD/interruption events."""
+
+    PRE_ROLL_BYTES = int(16000 * 2 * 0.25)
+    MAX_UTTERANCE_BYTES = 16000 * 2 * 20
+    MIN_UTTERANCE_BYTES = int(16000 * 2 * 0.25)
+
+    def __init__(self, events: asyncio.Queue) -> None:
+        super().__init__(name="VoiceActivityCollector")
+        self.events = events
+        self.assistant_speaking = False
+        self.in_speech = False
+        self.pre_roll = bytearray()
+        self.utterance = bytearray()
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
+        await super().process_frame(frame, direction)
+        if direction == FrameDirection.DOWNSTREAM:
+            if isinstance(frame, InputAudioRawFrame):
+                if self.in_speech:
+                    remaining = self.MAX_UTTERANCE_BYTES - len(self.utterance)
+                    if remaining > 0:
+                        self.utterance.extend(frame.audio[:remaining])
+                else:
+                    self.pre_roll.extend(frame.audio)
+                    if len(self.pre_roll) > self.PRE_ROLL_BYTES:
+                        del self.pre_roll[:-self.PRE_ROLL_BYTES]
+            elif isinstance(frame, VADUserStartedSpeakingFrame):
+                if not self.in_speech:
+                    self.in_speech = True
+                    self.utterance = bytearray(self.pre_roll)
+                    self.pre_roll.clear()
+                    await self.events.put({"type": "speech_started"})
+                    if self.assistant_speaking:
+                        await self.events.put({"type": "interruption"})
+            elif isinstance(frame, VADUserStoppedSpeakingFrame):
+                if self.in_speech:
+                    self.in_speech = False
+                    utterance = bytes(self.utterance)
+                    self.utterance.clear()
+                    if len(utterance) >= self.MIN_UTTERANCE_BYTES:
+                        await self.events.put({"type": "utterance", "audio": utterance})
+
+        await self.push_frame(frame, direction)
+
+
+class PipecatVADSession:
+    """Long-lived Pipecat VAD pipeline for one browser microphone session."""
+
+    def __init__(self) -> None:
+        self.events: asyncio.Queue = asyncio.Queue()
+        self.collector = VoiceActivityCollector(self.events)
+        self.vad = VADProcessor(
+            vad_analyzer=SileroVADAnalyzer(
+                sample_rate=16000,
+                params=VADParams(
+                    confidence=0.7,
+                    start_secs=0.25,
+                    stop_secs=0.45,
+                    min_volume=0.6,
+                ),
+            )
+        )
+        self.pipeline = Pipeline([self.vad, self.collector])
+        self.task = PipelineTask(
+            self.pipeline,
+            params=PipelineParams(
+                allow_interruptions=True,
+                audio_in_sample_rate=16000,
+                audio_out_sample_rate=24000,
+                enable_metrics=False,
+                enable_usage_metrics=False,
+            ),
+            enable_rtvi=False,
+            enable_turn_tracking=False,
+            idle_timeout_secs=None,
+        )
+        self.runner = PipelineRunner(handle_sigint=False, handle_sigterm=False)
+        self.runner_task: asyncio.Task | None = None
+        self.started = asyncio.Event()
+        self.closed = False
+
+    async def start(self) -> None:
+        @self.task.event_handler("on_pipeline_started")
+        async def on_pipeline_started(_task, _frame) -> None:
+            self.started.set()
+
+        self.runner_task = asyncio.create_task(self.runner.run(self.task))
+        try:
+            await asyncio.wait_for(self.started.wait(), timeout=15)
+        except BaseException:
+            await self.close()
+            raise
+
+    def set_assistant_speaking(self, speaking: bool) -> None:
+        self.collector.assistant_speaking = speaking
+
+    async def push_audio(self, pcm: bytes) -> None:
+        if self.closed:
+            raise RuntimeError("Pipecat VAD session is closed")
+        if not pcm or len(pcm) % 2:
+            raise ValueError("Audio must contain complete 16-bit PCM samples")
+        await self.task.queue_frame(
+            InputAudioRawFrame(audio=pcm, sample_rate=16000, num_channels=1)
+        )
+
+    async def close(self) -> None:
+        if self.closed:
+            return
+        self.closed = True
+        if self.runner_task and not self.runner_task.done():
+            try:
+                await self.task.cancel(reason="Voice WebSocket closed")
+                await asyncio.wait_for(self.runner_task, timeout=5)
+            except (asyncio.TimeoutError, asyncio.CancelledError):
+                self.runner_task.cancel()
+                await asyncio.gather(self.runner_task, return_exceptions=True)
+
