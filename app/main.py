@@ -60,6 +60,8 @@ def create_app(settings: Settings = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
+        global tts_manager
+
         active_settings.validate()
         logger.info("Azure OpenAI voice assistant API starting")
         try:
