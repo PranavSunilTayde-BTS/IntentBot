@@ -462,6 +462,7 @@ class StreamingAzureTTS:
                 handle_sigterm=False,
             )
 
+   
     def _create_tts(self):
         if not self.settings.azure_speech_region:
             raise RuntimeError(
@@ -474,10 +475,10 @@ class StreamingAzureTTS:
             settings=AzureTTSService.Settings(
                 voice=self.settings.azure_speech_voice,
                 language=Language.HI_IN,
-                rate="1.3",
             ),
             sample_rate=24000,
         )
+
 
     async def start(self):
         if self.endpoint_synthesis:
