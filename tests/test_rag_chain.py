@@ -24,7 +24,7 @@ class FakeAzureClient:
 def test_classifies_hindi_information_question_as_english_search_query() -> None:
     client = FakeAzureClient("QUESTION: What documents are required for a personal loan?")
 
-    search_query = asyncio.run(
+    classification = asyncio.run(
         chain.classify_customer_message(
             client,
             "deployment",
@@ -32,14 +32,37 @@ def test_classifies_hindi_information_question_as_english_search_query() -> None
         )
     )
 
-    assert search_query == "What documents are required for a personal loan?"
+    assert classification == (
+        "PERSONAL_LOAN_QUERY",
+        "What documents are required for a personal loan?",
+    )
     assert client.calls[0]["temperature"] == 0
+
+
+def test_classifies_text_around_category_label() -> None:
+    client = FakeAzureClient(
+        "The appropriate category is PERSONAL_LOAN_QUERY: "
+        "What documents are required for a personal loan?"
+    )
+
+    classification = asyncio.run(
+        chain.classify_customer_message(
+            client,
+            "deployment",
+            "Personal loan ke liye kaunse documents chahiye?",
+        )
+    )
+
+    assert classification == (
+        "PERSONAL_LOAN_QUERY",
+        "What documents are required for a personal loan?",
+    )
 
 
 def test_classifies_refusal_as_conversation() -> None:
     client = FakeAzureClient("CONVERSATION")
 
-    search_query = asyncio.run(
+    classification = asyncio.run(
         chain.classify_customer_message(
             client,
             "deployment",
@@ -47,7 +70,17 @@ def test_classifies_refusal_as_conversation() -> None:
         )
     )
 
-    assert search_query is None
+    assert classification == ("CONVERSATION", None)
+
+
+def test_unrecognized_classifier_output_does_not_raise() -> None:
+    client = FakeAzureClient("I can't determine a category for this message.")
+
+    classification = asyncio.run(
+        chain.classify_customer_message(client, "deployment", "Can you help me?")
+    )
+
+    assert classification == ("OTHER_QUERY", None)
 
 
 def test_answer_uses_retrieved_context_only(monkeypatch) -> None:

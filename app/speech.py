@@ -4,67 +4,40 @@ import asyncio
 import io
 import wave
 
-import logging
-
-import time
-
 import numpy as np
+from loguru import logger
 
 import azure.cognitiveservices.speech as speechsdk
 from pipecat.frames.frames import (
-    EndFrame,
     ErrorFrame,
     Frame,
-    InputAudioRawFrame,
-    TranscriptionFrame,
     TTSAudioRawFrame,
     TTSSpeakFrame,
-    TTSStoppedFrame
 )
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.runner import PipelineRunner
 from pipecat.pipeline.task import PipelineParams, PipelineTask
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
-from pipecat.services.azure.stt import AzureSTTService
 from pipecat.services.azure.tts import AzureTTSService
 from pipecat.transcriptions.language import Language
 
 from app.config import Settings
 
-logger=logging.getLogger(__name__)
-
 class AudioCollector(FrameProcessor):
-    """Collect generated PCM audio and detect TTS completion."""
+    """Collect generated PCM frames from the Pipecat TTS pipeline."""
 
     def __init__(self) -> None:
         super().__init__(name="AzureSpeechAudioCollector")
         self.audio = bytearray()
         self.errors: list[str] = []
-        self.finished = asyncio.Event()
 
-    def reset(self) -> None:
-        self.audio.clear()
-        self.errors.clear()
-        self.finished.clear()
-
-    async def process_frame(
-        self,
-        frame: Frame,
-        direction: FrameDirection
-    ) -> None:
+    async def process_frame(self, frame: Frame, direction: FrameDirection) -> None:
         await super().process_frame(frame, direction)
-
         if direction == FrameDirection.DOWNSTREAM:
             if isinstance(frame, TTSAudioRawFrame):
                 self.audio.extend(frame.audio)
-
             elif isinstance(frame, ErrorFrame):
                 self.errors.append(frame.error)
-                self.finished.set()
-
-            elif isinstance(frame, TTSStoppedFrame):
-                self.finished.set()
-
         await self.push_frame(frame, direction)
 
 class PersistentAzureTTS:
@@ -95,7 +68,6 @@ class PersistentAzureTTS:
                 voice=self.settings.azure_speech_voice,
                 language=Language.HI_IN,
             ),
-            push_stop_frames=True,
         )
 
         self.collector = AudioCollector()
@@ -217,248 +189,68 @@ class PersistentAzureTTS:
         print("[TTS] Persistent pipeline stopped")
 
 
-class TranscriptionCollector(FrameProcessor):
-
-    def __init__(self):
-        super().__init__(
-            name="AzureSpeechTranscriptionCollector"
-        )
-
-        self.text_parts = []
-        self.errors = []
-        self.completed = asyncio.Event()
-        self.completion_task = None
-
-    def reset(self):
-        self.text_parts.clear()
-        self.errors.clear()
-        self.completed.clear()
-
-        if self.completion_task and not self.completion_task.done():
-            self.completion_task.cancel()
-
-        self.completion_task = None
-
-    async def _complete_after_quiet_period(self):
-        try:
-            await asyncio.sleep(0.7)
-            self.completed.set()
-        except asyncio.CancelledError:
-            pass
-
-    async def process_frame(self, frame, direction):
-
-        await super().process_frame(frame, direction)
-
-        if direction == FrameDirection.DOWNSTREAM:
-
-            if isinstance(frame, TranscriptionFrame):
-
-                text = frame.text.strip()
-
-                if text:
-                    self.text_parts.append(text)
-
-                    if (
-                        self.completion_task
-                        and not self.completion_task.done()
-                    ):
-                        self.completion_task.cancel()
-
-                    self.completion_task = asyncio.create_task(
-                        self._complete_after_quiet_period()
-                    )
-
-            elif isinstance(frame, ErrorFrame):
-
-                self.errors.append(frame.error)
-                self.completed.set()
-
-        await self.push_frame(frame, direction)
-
-class PersistentAzureSTT:
-
-    def __init__(self, settings: Settings):
-        self.settings = settings
-
-        self.stt = None
-        self.collector = None
-        self.pipeline = None
-        self.task = None
-        self.runner = None
-        self.runner_task = None
-
-        self.started = asyncio.Event()
-        self.lock = asyncio.Lock()
-
-        self.closed = False
-        self.failed = False
-
-    async def start(self):
-        """Initialize the STT pipeline once."""
-
-        self.stt = _create_azure_stt(self.settings)
-
-        self.collector = TranscriptionCollector()
-
-        self.pipeline = Pipeline([
-            self.stt,
-            self.collector,
-        ])
-
-        self.task = PipelineTask(
-            self.pipeline,
-            params=PipelineParams(
-                enable_metrics=False,
-                enable_usage_metrics=False,
-            ),
-            enable_rtvi=False,
-            enable_turn_tracking=False,
-            idle_timeout_secs=None,
-        )
-
-        self.runner = PipelineRunner(
-            handle_sigint=False,
-            handle_sigterm=False,
-        )
-
-        @self.task.event_handler("on_pipeline_started")
-        async def on_pipeline_started(_task, _frame):
-            self.started.set()
-
-        self.runner_task = asyncio.create_task(
-            self.runner.run(self.task)
-        )
-
-        try:
-            await asyncio.wait_for(
-                self.started.wait(),
-                timeout=10,
-            )
-
-            print("[STT] Persistent pipeline started")
-
-        except Exception:
-            await self.close()
-            raise
-
-    async def transcribe(self, audio: bytes) -> str:
-        """Transcribe audio using the existing pipeline."""
-
-        if self.closed or self.failed:
-            raise RuntimeError("Persistent STT pipeline is unavailable")
-
-        async with self.lock:
-
-            self.collector.reset()
-
-            try:
-                await self.task.queue_frames([
-                    InputAudioRawFrame(
-                        audio,
-                        sample_rate=16000,
-                        num_channels=1,
-                    )
-                ])
-
-                await asyncio.wait_for(
-                    self.collector.completed.wait(),
-                    timeout=12,
-                )
-
-                if self.collector.errors:
-                    raise RuntimeError(
-                        self.collector.errors[0]
-                    )
-
-                if not self.collector.text_parts:
-                    return ""
-
-                return " ".join(self.collector.text_parts)
-
-            except Exception:
-                self.failed = True
-                raise
-
-    async def close(self):
-        """Close the persistent STT pipeline."""
-
-        if self.closed:
-            return
-
-        self.closed = True
-
-        if self.task and self.runner_task:
-            if not self.runner_task.done():
-
-                await self.task.cancel(
-                    reason="Application shutting down"
-                )
-
-                try:
-                    await asyncio.wait_for(
-                        self.runner_task,
-                        timeout=5,
-                    )
-
-                except Exception:
-                    self.runner_task.cancel()
-
-                    await asyncio.gather(
-                        self.runner_task,
-                        return_exceptions=True,
-                    )
-
-        print("[STT] Persistent pipeline stopped")
-
-
-def _create_azure_stt(settings: Settings) -> AzureSTTService:
-    stt_options: dict[str, object] = {
-        "api_key": settings.azure_speech_key,
-        "sample_rate": 16000,
-        "settings": AzureSTTService.Settings(language=Language.HI_IN),
-    }
-    if settings.azure_speech_endpoint:
-        stt_options["private_endpoint"] = settings.azure_speech_endpoint
-    else:
-        stt_options["region"] = settings.azure_speech_region
-    return AzureSTTService(**stt_options)
-
-
 async def transcribe_azure_speech(
     audio: bytes,
     settings: Settings,
 ) -> str:
-
     audio = trim_silence(audio)
-
     if not audio or len(audio) % 2:
-        raise ValueError(
-            "Audio must contain non-empty, 16-bit PCM samples"
-        )
+        raise ValueError("Audio must contain non-empty, 16-bit PCM samples")
 
-    if stt_manager is None:
-        raise RuntimeError("STT manager is not initialized")
-
-    return await stt_manager.transcribe(audio)
+    return await asyncio.to_thread(_recognize_azure_speech, audio, settings)
 
 
-async def synthesize_azure_speech(
-    text: str,
-    settings: Settings
-) -> bytes:
-
+def _recognize_azure_speech(audio: bytes, settings: Settings) -> str:
     if settings.azure_speech_endpoint:
-        return await asyncio.to_thread(
-            _synthesize_with_endpoint,
-            text,
-            settings,
+        speech_config = speechsdk.SpeechConfig(
+            subscription=settings.azure_speech_key,
+            endpoint=settings.azure_speech_endpoint,
         )
+    else:
+        speech_config = speechsdk.SpeechConfig(
+            subscription=settings.azure_speech_key,
+            region=settings.azure_speech_region,
+        )
+    speech_config.speech_recognition_language = Language.HI_IN.value
 
-    if tts_manager is None:
-        raise RuntimeError("TTS manager is not initialized")
+    stream_format = speechsdk.audio.AudioStreamFormat(
+        samples_per_second=16000,
+        bits_per_sample=16,
+        channels=1,
+    )
+    audio_stream = speechsdk.audio.PushAudioInputStream(
+        stream_format=stream_format
+    )
+    audio_config = speechsdk.audio.AudioConfig(stream=audio_stream)
+    recognizer = speechsdk.SpeechRecognizer(
+        speech_config=speech_config,
+        audio_config=audio_config,
+    )
+    recognition = recognizer.recognize_once_async()
+    try:
+        audio_stream.write(audio)
+    finally:
+        audio_stream.close()
+    result = recognition.get()
 
-    return await tts_manager.synthesize(text)
+    if result.reason == speechsdk.ResultReason.RecognizedSpeech:
+        return result.text.strip()
+    if result.reason == speechsdk.ResultReason.NoMatch:
+        logger.warning("Azure Speech did not recognize speech in the submitted audio")
+        return ""
+    if result.reason == speechsdk.ResultReason.Canceled:
+        details = result.cancellation_details
+        message = details.error_details or str(details.reason)
+        raise RuntimeError(f"Azure Speech STT recognition canceled: {message}")
+    raise RuntimeError(f"Unexpected Azure Speech STT result: {result.reason}")
+
+
+async def synthesize_azure_speech(text: str, settings: Settings) -> bytes:
+    """Synthesize speech using the configured Azure Speech resource."""
+    if settings.azure_speech_endpoint:
+        return await asyncio.to_thread(_synthesize_with_endpoint, text, settings)
+
+    return await _synthesize_with_pipecat(text, settings)
 
 
 def _synthesize_with_endpoint(text: str, settings: Settings) -> bytes:
@@ -469,6 +261,27 @@ def _synthesize_with_endpoint(text: str, settings: Settings) -> bytes:
     speech_config.speech_synthesis_voice_name = settings.azure_speech_voice
     speech_config.set_speech_synthesis_output_format(
         speechsdk.SpeechSynthesisOutputFormat.Audio16Khz128KBitRateMonoMp3
+    )
+    synthesizer = speechsdk.SpeechSynthesizer(
+        speech_config=speech_config,
+        audio_config=None,
+    )
+    result = synthesizer.speak_text_async(text).get()
+    if result.reason == speechsdk.ResultReason.SynthesizingAudioCompleted:
+        return result.audio_data
+
+    details = result.cancellation_details.error_details
+    raise RuntimeError(f"Azure Speech TTS synthesis failed: {details or 'request canceled'}")
+
+
+def _synthesize_endpoint_pcm(text: str, settings: Settings) -> bytes:
+    speech_config = speechsdk.SpeechConfig(
+        subscription=settings.azure_speech_key,
+        endpoint=settings.azure_speech_endpoint,
+    )
+    speech_config.speech_synthesis_voice_name = settings.azure_speech_voice
+    speech_config.set_speech_synthesis_output_format(
+        speechsdk.SpeechSynthesisOutputFormat.Raw24Khz16BitMonoPcm
     )
     synthesizer = speechsdk.SpeechSynthesizer(
         speech_config=speech_config,
@@ -515,7 +328,7 @@ async def _synthesize_with_pipecat(text: str, settings: Settings) -> bytes:
     runner_task = asyncio.create_task(runner.run(task))
     try:
         await asyncio.wait_for(started.wait(), timeout=10)
-        await task.queue_frames([TTSSpeakFrame(text)])
+        await task.queue_frames([TTSSpeakFrame(text), EndFrame()])
         await asyncio.wait_for(runner_task, timeout=40)
     except Exception:
         if not runner_task.done():
@@ -543,7 +356,7 @@ async def _synthesize_with_pipecat(text: str, settings: Settings) -> bytes:
 def trim_silence(
     audio: bytes,
     threshold: int = 400,
-    padding_ms: int = 200,
+    padding_ms: int = 1000,
 ) -> bytes:
     """
     Trim leading and trailing silence from mono 16-bit PCM audio.
@@ -565,28 +378,29 @@ def trim_silence(
     padding_samples = int(sample_rate * padding_ms / 1000)
 
     start = max(0, active[0] - padding_samples)
-    end = min(len(samples), active[-1] + padding_samples)
+    end = min(len(samples), active[-1] + padding_samples + 1)
 
     trimmed = samples[start:end]
 
     return trimmed.tobytes()
 
-stt_manager: PersistentAzureSTT | None = None
+tts_manager: PersistentAzureTTS | None = None
 
 
-async def initialize_stt(settings: Settings):
-    global stt_manager
+async def initialize_tts(settings: Settings) -> None:
+    global tts_manager
 
-    stt_manager = PersistentAzureSTT(settings)
-    await stt_manager.start()
+    tts_manager = PersistentAzureTTS(settings)
+    await tts_manager.start()
 
 
-async def shutdown_stt():
-    global stt_manager
+async def shutdown_tts() -> None:
+    global tts_manager
 
-    if stt_manager:
-        await stt_manager.close()
-        stt_manager = None
+    if tts_manager:
+        await tts_manager.close()
+        tts_manager = None
+
 
 class WebSocketAudioCollector(FrameProcessor):
     """Collects TTS frames and forwards PCM chunks through an asyncio queue."""
@@ -619,56 +433,56 @@ class StreamingAzureTTS:
 
     def __init__(self, settings):
         self.settings = settings
-
-        self.collector = WebSocketAudioCollector()
-
-        self.tts = self._create_tts()
-
-        self.pipeline = Pipeline([
-            self.tts,
-            self.collector,
-        ])
-
-        self.task = PipelineTask(
-            self.pipeline,
-            params=PipelineParams(
-                audio_out_sample_rate=24000,
-                enable_metrics=False,
-                enable_usage_metrics=False,
-            ),
-            enable_rtvi=False,
-            enable_turn_tracking=False,
-            idle_timeout_secs=None,
-        )
-
-        self.runner = PipelineRunner(
-            handle_sigint=False,
-            handle_sigterm=False,
-        )
-
+        self.endpoint_synthesis = bool(settings.azure_speech_endpoint)
+        self.collector = None
+        self.tts = None
+        self.pipeline = None
+        self.task = None
+        self.runner = None
         self.runner_task = None
         self.started = asyncio.Event()
         self.lock = asyncio.Lock()
+        if not self.endpoint_synthesis:
+            self.collector = WebSocketAudioCollector()
+            self.tts = self._create_tts()
+            self.pipeline = Pipeline([self.tts, self.collector])
+            self.task = PipelineTask(
+                self.pipeline,
+                params=PipelineParams(
+                    audio_out_sample_rate=24000,
+                    enable_metrics=False,
+                    enable_usage_metrics=False,
+                ),
+                enable_rtvi=False,
+                enable_turn_tracking=False,
+                idle_timeout_secs=None,
+            )
+            self.runner = PipelineRunner(
+                handle_sigint=False,
+                handle_sigterm=False,
+            )
 
    
     def _create_tts(self):
-        options = {
-            "api_key": self.settings.azure_speech_key,
-            "region": self.settings.azure_speech_region,
-            "settings": AzureTTSService.Settings(
+        if not self.settings.azure_speech_region:
+            raise RuntimeError(
+                "AZURE_SPEECH_REGION is required for streaming Azure TTS"
+            )
+
+        return AzureTTSService(
+            api_key=self.settings.azure_speech_key,
+            region=self.settings.azure_speech_region,
+            settings=AzureTTSService.Settings(
                 voice=self.settings.azure_speech_voice,
                 language=Language.HI_IN,
             ),
-            "sample_rate": 24000,
-        }
-
-        if self.settings.azure_speech_endpoint:
-            options["private_endpoint"] = self.settings.azure_speech_endpoint
-
-        return AzureTTSService(**options)
+            sample_rate=24000,
+        )
 
 
     async def start(self):
+        if self.endpoint_synthesis:
+            return
 
         @self.task.event_handler("on_pipeline_started")
         async def on_pipeline_started(_task, _frame):
@@ -689,6 +503,23 @@ class StreamingAzureTTS:
             return
 
         async with self.lock:
+            if self.endpoint_synthesis:
+                try:
+                    audio = await asyncio.to_thread(
+                        _synthesize_endpoint_pcm,
+                        text.strip(),
+                        self.settings,
+                    )
+                    for offset in range(0, len(audio), 8192):
+                        await websocket.send_bytes(audio[offset:offset + 8192])
+                    await websocket.send_json({"type": "done"})
+                except Exception as exc:
+                    await websocket.send_json({
+                        "type": "error",
+                        "message": str(exc),
+                    })
+                    raise
+                return
 
             # Create a fresh queue for this response.
             self.collector.audio_queue = asyncio.Queue()
@@ -732,7 +563,7 @@ class StreamingAzureTTS:
 
     async def close(self):
 
-        if self.runner_task and not self.runner_task.done():
+        if self.task and self.runner_task and not self.runner_task.done():
 
             await self.task.cancel(
                 reason="WebSocket disconnected"

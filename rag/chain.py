@@ -1,13 +1,14 @@
 """Question classification and grounded answers from the loan knowledge base."""
 
+import logging
+import re
+
 from openai import AsyncAzureOpenAI
 
 from rag.retriever import retrieve_context
 
 NO_SUPPORTED_ANSWER = "NO_SUPPORTED_ANSWER"
-
-
-
+logger = logging.getLogger(__name__)
 
 async def classify_customer_message(
     client: AsyncAzureOpenAI,
@@ -59,28 +60,51 @@ or a restricted financial question, return OTHER_QUERY.
         max_tokens=100,
     )
 
-    classification = result.choices[0].message.content
+    classification = (result.choices[0].message.content or "").strip()
+    category_matches = list(
+        re.finditer(
+            r"\b(PERSONAL_LOAN_QUERY|OTHER_QUERY|CONVERSATION)\b",
+            classification,
+            flags=re.IGNORECASE,
+        )
+    )
 
-    if not classification:
-        raise RuntimeError("Classification returned an empty response")
+    if category_matches:
+        categories = {match.group(1).upper() for match in category_matches}
+        if len(categories) == 1:
+            category = categories.pop()
+            if category != "PERSONAL_LOAN_QUERY":
+                return category, None
 
-    classification = classification.strip()
+            match = category_matches[0]
+            search_query = classification[match.end():].strip()
+            search_query = re.sub(
+                r"^(?:translation|search query|question)\s*[:=-]\s*",
+                "",
+                search_query,
+                flags=re.IGNORECASE,
+            ).strip(" \t\r\n:=-\"'")
+            return "PERSONAL_LOAN_QUERY", search_query or message
 
-    if classification.casefold() == "conversation":
-        return "CONVERSATION", None
-
-    if classification.casefold() == "other_query":
+        logger.warning(
+            "Customer message classifier returned conflicting categories; "
+            "treating it as OTHER_QUERY"
+        )
         return "OTHER_QUERY", None
 
-    prefix, separator, search_query = classification.partition(":")
+    legacy_question = re.match(
+        r"^(?:QUESTION|TRANSLATION)\s*[:=-]\s*(.+)$",
+        classification,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    if legacy_question:
+        return "PERSONAL_LOAN_QUERY", legacy_question.group(1).strip()
 
-    if prefix.strip().casefold() == "personal_loan_query" and separator:
-        search_query = search_query.strip()
-
-        if search_query:
-            return "PERSONAL_LOAN_QUERY", search_query
-
-    raise RuntimeError("Invalid classification response")
+    logger.warning(
+        "Customer message classifier returned an unrecognized category; "
+        "treating it as OTHER_QUERY"
+    )
+    return "OTHER_QUERY", None
 
 
 
