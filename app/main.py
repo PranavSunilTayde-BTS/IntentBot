@@ -1,5 +1,6 @@
 """FastAPI application and Azure OpenAI chat endpoint."""
 
+import asyncio
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Literal, Optional
@@ -23,7 +24,10 @@ from app.speech import (
 from rag.chain import answer_question, classify_customer_message
 
 MAX_AUDIO_BYTES = 1_000_000
-# counter = 0
+MAX_SILENCE_PROMPTS = 2
+SILENCE_PROMPT_TEXT = "Kya aapko meri awaaz aa rahi hai?"
+FINAL_SILENCE_TEXT = "Mujhe lag raha hai ki aap is samay vyast hai. Aapka din shubh rahe."
+silence_sessions: dict[str, int] = {}
 
 
 class ChatMessage(BaseModel):
@@ -37,6 +41,16 @@ class ChatRequest(BaseModel):
 
 class ChatResponse(BaseModel):
     reply: str
+
+
+class SilenceRequest(BaseModel):
+    session_id: str = Field(min_length=1, max_length=128)
+
+
+class SilenceResponse(BaseModel):
+    reply: str
+    silence_prompt_count: int = 0
+    end_call: bool = False
 
 
 class SpeechRequest(BaseModel):
@@ -98,13 +112,30 @@ def create_app(settings: Settings = None) -> FastAPI:
             await tts_session.start()
 
             await websocket.send_json({"type": "ready"})
+            speak_task: asyncio.Task | None = None
+
             while True:
                 data = await websocket.receive_json()
-                if data.get("type") == "speak":
-                    await tts_session.speak(data.get("text", ""), websocket)
+                message_type = data.get("type")
+
+                if message_type == "cancel":
+                    await tts_session.cancel()
+                    if speak_task and not speak_task.done():
+                        speak_task.cancel()
+                    continue
+
+                if message_type == "speak":
+                    if speak_task and not speak_task.done():
+                        await tts_session.cancel()
+                        speak_task.cancel()
+                    speak_task = asyncio.create_task(
+                        tts_session.speak(data.get("text", ""), websocket)
+                    )
 
         except WebSocketDisconnect:
             logger.debug("TTS WebSocket client disconnected")
+            if tts_session:
+                await tts_session.mark_disconnected()
 
         except Exception as exc:
             logger.exception("TTS WebSocket error: {}", exc)
@@ -122,6 +153,9 @@ def create_app(settings: Settings = None) -> FastAPI:
                 logger.debug("Could not send TTS error to disconnected client")
 
         finally:
+            if 'speak_task' in locals() and speak_task and not speak_task.done():
+                speak_task.cancel()
+                await asyncio.gather(speak_task, return_exceptions=True)
             if tts_session:
                 await tts_session.close()
 
@@ -206,6 +240,36 @@ def create_app(settings: Settings = None) -> FastAPI:
             else:
                 detail = "Azure OpenAI chat request failed; check the backend log for the provider error."
             raise HTTPException(status_code=502, detail=detail) from None
+
+    @app.post("/api/silence/check", response_model=SilenceResponse, tags=["voice"])
+    async def silence_check(request: SilenceRequest) -> SilenceResponse:
+        """Return the next telephony silence prompt or final closing."""
+        prompt_count = silence_sessions.get(request.session_id, 0)
+
+        if prompt_count < MAX_SILENCE_PROMPTS:
+            silence_sessions[request.session_id] = prompt_count + 1
+            return SilenceResponse(
+                reply=SILENCE_PROMPT_TEXT,
+                silence_prompt_count=prompt_count + 1,
+                end_call=False,
+            )
+
+        silence_sessions.pop(request.session_id, None)
+        return SilenceResponse(
+            reply=FINAL_SILENCE_TEXT,
+            silence_prompt_count=MAX_SILENCE_PROMPTS,
+            end_call=True,
+        )
+
+    @app.post("/api/silence/reset", tags=["voice"])
+    async def silence_reset(request: SilenceRequest) -> dict:
+        silence_sessions.pop(request.session_id, None)
+        return {"status": "reset"}
+
+    @app.post("/api/silence/end", tags=["voice"])
+    async def silence_end(request: SilenceRequest) -> dict:
+        silence_sessions.pop(request.session_id, None)
+        return {"status": "ended"}
 
     @app.post("/api/speech", tags=["voice"])
     async def speech(request: SpeechRequest) -> Response:

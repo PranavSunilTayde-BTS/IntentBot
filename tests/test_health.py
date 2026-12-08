@@ -899,6 +899,49 @@ def test_streaming_tts_sends_custom_endpoint_audio_in_chunks(monkeypatch) -> Non
     assert websocket.json_messages == [{"type": "done"}]
 
 
+def test_streaming_tts_cancel_stops_custom_endpoint_chunks(monkeypatch) -> None:
+    import app.speech as speech_module
+
+    audio = b"\x00\x00" * 5000
+    monkeypatch.setattr(
+        speech_module,
+        "_synthesize_endpoint_pcm",
+        lambda _text, _settings: audio,
+    )
+
+    class FakeWebSocket:
+        def __init__(self) -> None:
+            self.binary_messages = []
+            self.json_messages = []
+
+        async def send_bytes(self, chunk) -> None:
+            self.binary_messages.append(chunk)
+
+        async def send_json(self, message) -> None:
+            self.json_messages.append(message)
+
+    settings = Settings(
+        azure_speech_key="speech-test-key",
+        azure_speech_endpoint="https://speech-resource.cognitiveservices.azure.com",
+    )
+    streaming_tts = speech_module.StreamingAzureTTS(settings)
+    websocket = FakeWebSocket()
+
+    async def run() -> None:
+        speak_task = asyncio.create_task(
+            streaming_tts.speak("Hello", websocket)
+        )
+        await asyncio.sleep(0)
+        await streaming_tts.cancel()
+        await speak_task
+
+    asyncio.run(run())
+
+    assert streaming_tts.cancelled is True
+    assert websocket.binary_messages == []
+    assert websocket.json_messages == []
+
+
 def test_trim_silence_preserves_available_trailing_silence() -> None:
     import app.speech as speech_module
 
@@ -956,3 +999,46 @@ def test_streaming_tts_requires_region_even_with_custom_endpoint() -> None:
 
     with pytest.raises(RuntimeError, match="Streaming Azure TTS requires AZURE_SPEECH_REGION"):
         session._create_tts()
+
+
+def test_silence_check_prompts_twice_then_ends_call() -> None:
+    settings = Settings(
+        openai_api_key="test-azure-key",
+        azure_speech_key="speech-test-key",
+        azure_speech_region="eastus",
+        azure_openai_endpoint="https://example.openai.azure.com/",
+        azure_openai_deployment="gpt-4o-mini",
+    )
+
+    with TestClient(create_app(settings)) as client:
+        first = client.post("/api/silence/check", json={"session_id":"silence-test"})
+        second = client.post("/api/silence/check", json={"session_id":"silence-test"})
+        final = client.post("/api/silence/check", json={"session_id":"silence-test"})
+
+    assert first.status_code == 200
+    assert first.json()["reply"] == "Kya aapko meri awaaz aa rahi hai?"
+    assert first.json()["silence_prompt_count"] == 1
+    assert first.json()["end_call"] is False
+    assert second.json()["silence_prompt_count"] == 2
+    assert second.json()["end_call"] is False
+    assert final.json()["reply"] == "Mujhe lag raha hai ki aap is samay vyast hai. Aapka din shubh rahe."
+    assert final.json()["silence_prompt_count"] == 2
+    assert final.json()["end_call"] is True
+
+
+def test_silence_reset_clears_prompt_sequence() -> None:
+    settings = Settings(
+        openai_api_key="test-azure-key",
+        azure_speech_key="speech-test-key",
+        azure_speech_region="eastus",
+        azure_openai_endpoint="https://example.openai.azure.com/",
+        azure_openai_deployment="gpt-4o-mini",
+    )
+
+    with TestClient(create_app(settings)) as client:
+        client.post("/api/silence/check", json={"session_id":"reset-test"})
+        reset = client.post("/api/silence/reset", json={"session_id":"reset-test"})
+        restarted = client.post("/api/silence/check", json={"session_id":"reset-test"})
+
+    assert reset.status_code == 200
+    assert restarted.json()["silence_prompt_count"] == 1

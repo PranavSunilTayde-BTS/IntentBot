@@ -6,6 +6,7 @@ import wave
 
 import numpy as np
 from loguru import logger
+from starlette.websockets import WebSocketDisconnect, WebSocketDisconnected
 
 import azure.cognitiveservices.speech as speechsdk
 from pipecat.frames.frames import (
@@ -442,6 +443,11 @@ class StreamingAzureTTS:
         self.runner_task = None
         self.started = asyncio.Event()
         self.lock = asyncio.Lock()
+        self.generation = 0
+        self.cancelled = False
+        self.disconnected = False
+        self.closed = False
+        self.active_task = None
         if not self.endpoint_synthesis:
             self.collector = WebSocketAudioCollector()
             self.tts = self._create_tts()
@@ -497,12 +503,44 @@ class StreamingAzureTTS:
             timeout=15,
         )
 
+    async def cancel(self):
+        """Cancel the current TTS generation without requiring a WebSocket close."""
+        self.generation += 1
+        self.cancelled = True
+
+        active_task = self.active_task
+        if active_task and not active_task.done():
+            active_task.cancel()
+
+        if self.task:
+            try:
+                await self.task.cancel(reason="TTS interrupted")
+            except Exception:
+                pass
+
+    async def mark_disconnected(self):
+        """Prevent all further sends after the client disconnects."""
+        self.disconnected = True
+        await self.cancel()
+
+    def _is_generation_active(self, generation: int) -> bool:
+        return (
+            not self.closed
+            and not self.disconnected
+            and not self.cancelled
+            and self.generation == generation
+        )
+
     async def speak(self, text, websocket):
 
         if not text or not text.strip():
             return
 
         async with self.lock:
+            self.active_task = asyncio.current_task()
+            generation = self.generation + 1
+            self.generation = generation
+            self.cancelled = False
             if self.endpoint_synthesis:
                 try:
                     audio = await asyncio.to_thread(
@@ -511,13 +549,26 @@ class StreamingAzureTTS:
                         self.settings,
                     )
                     for offset in range(0, len(audio), 8192):
+                        if not self._is_generation_active(generation):
+                            return
                         await websocket.send_bytes(audio[offset:offset + 8192])
+                    if not self._is_generation_active(generation):
+                        return
                     await websocket.send_json({"type": "done"})
+                except (WebSocketDisconnect, WebSocketDisconnected):
+                    await self.mark_disconnected()
+                    return
+                except asyncio.CancelledError:
+                    return
                 except Exception as exc:
-                    await websocket.send_json({
-                        "type": "error",
-                        "message": str(exc),
-                    })
+                    if not self.disconnected:
+                        try:
+                            await websocket.send_json({
+                                "type": "error",
+                                "message": str(exc),
+                            })
+                        except (WebSocketDisconnect, WebSocketDisconnected):
+                            await self.mark_disconnected()
                     raise
                 return
 
@@ -531,37 +582,52 @@ class StreamingAzureTTS:
 
             try:
                 while True:
+                    if not self._is_generation_active(generation):
+                        return
 
                     item = await asyncio.wait_for(
                         audio_queue.get(),
                         timeout=30,
                     )
 
-                    # TTS response completed.
                     if item is None:
                         break
 
-                    # Propagate TTS errors.
                     if isinstance(item, Exception):
                         raise item
 
-                    # Send raw PCM audio immediately.
+                    if not self._is_generation_active(generation):
+                        return
+
                     await websocket.send_bytes(item)
 
-                await websocket.send_json({
-                    "type": "done"
-                })
+                if self._is_generation_active(generation):
+                    await websocket.send_json({"type": "done"})
 
+            except (WebSocketDisconnect, WebSocketDisconnected):
+                await self.mark_disconnected()
+                return
+            except asyncio.CancelledError:
+                return
             except Exception as exc:
-
-                await websocket.send_json({
-                    "type": "error",
-                    "message": str(exc),
-                })
-
+                if not self.disconnected:
+                    try:
+                        await websocket.send_json({
+                            "type": "error",
+                            "message": str(exc),
+                        })
+                    except (WebSocketDisconnect, WebSocketDisconnected):
+                        await self.mark_disconnected()
                 raise
 
     async def close(self):
+
+        self.closed = True
+        self.cancelled = True
+        self.generation += 1
+
+        if self.active_task and not self.active_task.done():
+            self.active_task.cancel()
 
         if self.task and self.runner_task and not self.runner_task.done():
 

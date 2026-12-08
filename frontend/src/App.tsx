@@ -309,6 +309,9 @@ export default function App() {
   const [muted, setMuted] = useState(false);
   const [errorText, setErrorText] = useState("");
   const [messages, setMessages] = useState<Message[]>([]);
+  const silenceTimerRef = useRef<number | null>(null);
+  const silencePromptCountRef = useRef(0);
+  const silenceSessionIdRef = useRef("");
 
   const addMessage = (speaker: Speaker, text: string) => {
     const cleanText = text.trim();
@@ -347,6 +350,9 @@ export default function App() {
     pendingSpeechRef.current = null;
 
     const socket = ttsSocketRef.current;
+    if (socket?.readyState === WebSocket.OPEN) {
+      socket.send(JSON.stringify({ type: "cancel" }));
+    }
     ttsSocketRef.current = null;
     ttsReadyRef.current = null;
     readyCancelRef.current = null;
@@ -446,8 +452,14 @@ export default function App() {
       if (!activeRef.current) return;
       if (!cleanText) {
         busyRef.current = false;
+        if (activeRef.current) {
+          startSilenceTimer();
+        }
         return;
       }
+      clearSilenceTimer();
+      silencePromptCountRef.current = 0;
+      await resetSilenceSession(silenceSessionIdRef.current);
       addMessage("You", cleanText);
       conversationRef.current = [...conversationRef.current, { role: "user", content: cleanText }];
       const assistantReply = await requestAssistantReply(conversationRef.current);
@@ -458,6 +470,9 @@ export default function App() {
       ];
       addMessage("Bajaj assistant", assistantReply.reply);
       await speakAndResume(assistantReply.reply, assistantReply.end_call);
+      if (!assistantReply.end_call && activeRef.current) {
+        startSilenceTimer();
+      }
     } catch (error) {
       busyRef.current = false;
       if (activeRef.current) {
@@ -636,6 +651,10 @@ export default function App() {
     setErrorText("");
     setMessages([]);
     conversationRef.current = [];
+    silencePromptCountRef.current = 0;
+    silenceSessionIdRef.current = typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random()}`;
     setMuted(false);
     mutedRef.current = false;
     busyRef.current = true;
@@ -656,7 +675,10 @@ export default function App() {
       conversationRef.current = [{ role: "assistant", content: greeting.reply }];
       addMessage("Bajaj assistant", greeting.reply);
       setSessionState("connected");
-      void speakAndResume(greeting.reply);
+      void (async () => {
+        await speakAndResume(greeting.reply);
+        startSilenceTimer();
+      })();
     } catch (error) {
       activeRef.current = false;
       busyRef.current = false;
@@ -683,10 +705,15 @@ export default function App() {
       source.disconnect();
     }
     ttsSourcesRef.current.clear();
+    if (ttsSocketRef.current?.readyState === WebSocket.OPEN) {
+      ttsSocketRef.current.send(JSON.stringify({ type: "cancel" }));
+    }
     closeWebSocket(ttsSocketRef.current);
     ttsSocketRef.current = null;
     ttsReadyRef.current = null;
     stopMicrophoneCapture();
+    clearSilenceTimer();
+    void endSilenceSession(silenceSessionIdRef.current);
 
     if (
       playbackContextRef.current &&
@@ -708,15 +735,71 @@ export default function App() {
     microphoneStreamRef.current?.getAudioTracks().forEach((track) => {
       track.enabled = !nextMuted;
     });
-    if (nextMuted) resetUtterance();
+    if (nextMuted) {
+      resetUtterance();
+      clearSilenceTimer();
+    } else {
+      startSilenceTimer();
+    }
+  };
+
+  const clearSilenceTimer = () => {
+    if (silenceTimerRef.current !== null) {
+      window.clearTimeout(silenceTimerRef.current);
+      silenceTimerRef.current = null;
+    }
+  };
+
+  const startSilenceTimer = () => {
+    clearSilenceTimer();
+    if (!activeRef.current || mutedRef.current) return;
+
+    silenceTimerRef.current = window.setTimeout(() => {
+      void (async () => {
+        if (!activeRef.current || mutedRef.current) return;
+
+        if (busyRef.current || assistantSpeakingRef.current) {
+          startSilenceTimer();
+          return;
+        }
+
+        try {
+          busyRef.current = true;
+          const result = await requestSilenceCheck(silenceSessionIdRef.current);
+          silencePromptCountRef.current = result.silence_prompt_count;
+          addMessage("Bajaj assistant", result.reply);
+
+          if (result.end_call) {
+            await speakAndResume(result.reply, true);
+            return;
+          }
+
+          await speakAndResume(result.reply, false);
+          busyRef.current = false;
+          if (activeRef.current) {
+            startSilenceTimer();
+          }
+        } catch (error) {
+          busyRef.current = false;
+          if (!activeRef.current) return;
+          setErrorText(error instanceof Error ? error.message : "Unable to check call inactivity.");
+          startSilenceTimer();
+        }
+      })();
+    }, 8000);
   };
 
   useEffect(() => () => {
     activeRef.current = false;
+    clearSilenceTimer();
+    void endSilenceSession(silenceSessionIdRef.current);
     assistantSpeakingRef.current = false;
     readyCancelRef.current?.();
     readyCancelRef.current = null;
     stopMicrophoneCapture();
+    if (ttsSocketRef.current?.readyState === WebSocket.OPEN) {
+      ttsSocketRef.current.send(JSON.stringify({ type: "cancel" }));
+    }
     closeWebSocket(ttsSocketRef.current);
     ttsSocketRef.current = null;
     ttsReadyRef.current = null;
@@ -814,4 +897,36 @@ export default function App() {
       <footer className="footer"><span>© Bajaj Markets</span><span>For information only · Subject to eligibility and applicable terms</span></footer>
     </main>
   );
+}
+
+async function requestSilenceCheck(sessionId: string): Promise<{
+  reply: string;
+  silence_prompt_count: number;
+  end_call: boolean;
+}> {
+  const response = await fetch("/api/silence/check", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId }),
+  });
+  if (!response.ok) throw new Error("Unable to check call inactivity.");
+  return response.json();
+}
+
+async function resetSilenceSession(sessionId: string): Promise<void> {
+  if (!sessionId) return;
+  await fetch("/api/silence/reset", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId }),
+  });
+}
+
+async function endSilenceSession(sessionId: string): Promise<void> {
+  if (!sessionId) return;
+  await fetch("/api/silence/end", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId }),
+  });
 }
