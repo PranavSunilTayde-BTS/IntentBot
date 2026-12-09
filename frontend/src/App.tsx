@@ -12,6 +12,7 @@ type Message = { id: number; speaker: Speaker; text: string };
 type ChatTurn = { role: ChatRole; content: string };
 type AssistantReply = { reply: string; end_call: boolean };
 type PendingSpeech = {
+  generation: number;
   resolve: () => void;
   reject: (error: Error) => void;
   audioSources: number;
@@ -20,6 +21,11 @@ type PendingSpeech = {
   streamDone: boolean;
   settled: boolean;
 };
+
+function recordStaleAudioChunk(counter: React.MutableRefObject<number>) {
+  counter.current += 1;
+  console.info("[VOICE] Ignored stale TTS audio chunk; total:", counter.current);
+}
 const TARGET_SAMPLE_RATE = 16000;
 const SPEECH_RMS_THRESHOLD = 0.012;
 const INTERRUPTION_RMS_THRESHOLD = 0.02;
@@ -147,6 +153,7 @@ function createTtsSocket(
   assistantSpeakingRef: React.MutableRefObject<boolean>,
   readyCancelRef: React.MutableRefObject<(() => void) | null>,
   pendingSpeechRef: React.MutableRefObject<PendingSpeech | null>,
+  staleAudioChunksRef: React.MutableRefObject<number>,
 ): Promise<void> {
 
   if (socketRef.current?.readyState === WebSocket.OPEN && readyRef.current) {
@@ -175,7 +182,20 @@ function createTtsSocket(
 
       if (event.data instanceof ArrayBuffer) {
         const speech = pendingSpeechRef.current;
-        if (!assistantSpeakingRef.current || !speech) return;
+        if (event.data.byteLength < 6) {
+          recordStaleAudioChunk(staleAudioChunksRef);
+          return;
+        }
+        const view = new DataView(event.data);
+        const generation = view.getUint32(0, false);
+        if (
+          !assistantSpeakingRef.current ||
+          !speech ||
+          speech.generation !== generation
+        ) {
+          recordStaleAudioChunk(staleAudioChunksRef);
+          return;
+        }
         const context = playbackContextRef.current;
 
         if (!context) return;
@@ -184,19 +204,19 @@ function createTtsSocket(
           if (context.state !== "running") {
             throw new Error("Audio playback was suspended by the browser. Please reconnect and allow audio playback.");
           }
-          if (event.data.byteLength < 2 || event.data.byteLength % 2 !== 0) {
+          const audioBytes = event.data.byteLength - 4;
+          if (audioBytes < 2 || audioBytes % 2 !== 0) {
             throw new Error("The speech service returned an invalid audio chunk.");
           }
 
           // Both configured TTS paths return mono, signed 16-bit PCM at 24 kHz.
-          const sampleCount = event.data.byteLength / 2;
-          const view = new DataView(event.data);
+          const sampleCount = audioBytes / 2;
           const samples = new Float32Array(sampleCount);
           for (let i = 0; i < sampleCount; i += 1) {
-            samples[i] = view.getInt16(i * 2, true) / 32768;
+            samples[i] = view.getInt16(4 + i * 2, true) / 32768;
             speech.audioPeak = Math.max(speech.audioPeak, Math.abs(samples[i]));
           }
-          speech.audioBytes += event.data.byteLength;
+          speech.audioBytes += audioBytes;
 
           const audioBuffer = context.createBuffer(1, sampleCount, TTS_SAMPLE_RATE);
           audioBuffer.copyToChannel(samples, 0);
@@ -233,9 +253,19 @@ function createTtsSocket(
         return;
       }
 
-      let message: { type?: string; message?: string };
+      let message: {
+        type?: string;
+        message?: string;
+        generation?: number;
+        discarded_chunks?: number;
+      };
       try {
-        message = JSON.parse(event.data as string) as { type?: string; message?: string };
+        message = JSON.parse(event.data as string) as {
+          type?: string;
+          message?: string;
+          generation?: number;
+          discarded_chunks?: number;
+        };
       } catch {
         const speech = pendingSpeechRef.current;
         if (speech && !speech.settled) {
@@ -255,6 +285,9 @@ function createTtsSocket(
 
       if (message.type === "done") {
         const speech = pendingSpeechRef.current;
+        if (speech && message.generation !== speech.generation) {
+          return;
+        }
         if (speech) {
           speech.streamDone = true;
           if (speech.audioBytes === 0 || speech.audioPeak < 0.0001) {
@@ -272,16 +305,31 @@ function createTtsSocket(
       }
 
       if (message.type === "error") {
+        const currentSpeech = pendingSpeechRef.current;
+        if (
+          message.generation !== undefined &&
+          currentSpeech &&
+          message.generation !== currentSpeech.generation
+        ) {
+          return;
+        }
         const error = new Error(message.message || "TTS failed");
 
-        if (pendingSpeechRef.current) {
-          const speech = pendingSpeechRef.current;
+        if (currentSpeech) {
+          const speech = currentSpeech;
           speech.settled = true;
           speech.reject(error);
           pendingSpeechRef.current = null;
         } else {
           reject(error);
         }
+      }
+
+      if (message.type === "stop") {
+        console.info(
+          "[VOICE] Backend stopped TTS; discarded queued chunks:",
+          message.discarded_chunks ?? 0,
+        );
       }
     };
 
@@ -345,8 +393,11 @@ export default function App() {
   const interruptionCandidateChunksRef = useRef<Uint8Array[]>([]);
   const interruptionCandidateSamplesRef = useRef(0);
   const interruptionCandidateGapSamplesRef = useRef(0);
+  const speechStartCandidateAtRef = useRef<number | null>(null);
+  const speechStartCandidateGapSamplesRef = useRef(0);
   const noiseFloorRef = useRef(0);
   const pendingSpeechRef = useRef<PendingSpeech | null>(null);
+  const staleAudioChunksRef = useRef(0);
   const speechGenerationRef = useRef(0);
   const utteranceChunksRef = useRef<Uint8Array[]>([]);
   const utteranceBytesRef = useRef(0);
@@ -377,9 +428,14 @@ export default function App() {
     interruptionCandidateChunksRef.current = [];
     interruptionCandidateSamplesRef.current = 0;
     interruptionCandidateGapSamplesRef.current = 0;
+    speechStartCandidateAtRef.current = null;
+    speechStartCandidateGapSamplesRef.current = 0;
   };
-  const stopAssistantSpeech = () => {
+  const stopAssistantSpeech = (vadDetectedAt?: number) => {
     if (!assistantSpeakingRef.current) return;
+    const interruptedSpeech = pendingSpeechRef.current;
+    const stopStartedAt = performance.now();
+    const scheduledSources = ttsSourcesRef.current.size;
     speechGenerationRef.current += 1;
     assistantSpeakingRef.current = false;
     busyRef.current = false;
@@ -409,13 +465,18 @@ export default function App() {
       }));
     }
     if (ttsSocketRef.current?.readyState === WebSocket.OPEN) {
-      ttsSocketRef.current.send(JSON.stringify({ type: "cancel" }));
+      ttsSocketRef.current.send(JSON.stringify({
+        type: "cancel",
+        generation: interruptedSpeech?.generation,
+        vad_detected_at: vadDetectedAt,
+      }));
     }
-    const interruptedTtsSocket = ttsSocketRef.current;
-    ttsSocketRef.current = null;
-    ttsReadyRef.current = null;
-    readyCancelRef.current = null;
-    closeWebSocket(interruptedTtsSocket, "Speech interrupted");
+    console.info(
+      "[VOICE] Browser playback stopped; interruption_to_stop_ms:",
+      (performance.now() - stopStartedAt).toFixed(1),
+      "scheduled_sources_stopped:",
+      scheduledSources,
+    );
   };
   const speakAndResume = async (
   text: string,
@@ -423,7 +484,7 @@ export default function App() {
 ) => {
   const generation = ++speechGenerationRef.current;
   try {
-    await streamAzureSpeech(text);
+    await streamAzureSpeech(text, generation);
     if (generation !== speechGenerationRef.current) return;
     assistantSpeakingRef.current = false;
     if (voiceSocketRef.current?.readyState === WebSocket.OPEN) {
@@ -534,7 +595,7 @@ export default function App() {
       }
     });
   };
-  const streamAzureSpeech = async (text: string): Promise<void> => {
+  const streamAzureSpeech = async (text: string, generation: number): Promise<void> => {
   if (!playbackContextRef.current) {
     playbackContextRef.current = new AudioContext();
   }
@@ -559,8 +620,10 @@ export default function App() {
     assistantSpeakingRef,
     readyCancelRef,
     pendingSpeechRef,
+    staleAudioChunksRef,
   );
 
+  if (generation !== speechGenerationRef.current) return;
   if (ttsSocketRef.current?.readyState !== WebSocket.OPEN) {
     throw new Error("TTS WebSocket is not connected.");
   }
@@ -568,6 +631,7 @@ export default function App() {
   nextPlayTimeRef.current = context.currentTime + 0.03;
   await new Promise<void>((resolve, reject) => {
     const speech: PendingSpeech = {
+      generation,
       resolve,
       reject,
       audioSources: 0,
@@ -582,6 +646,7 @@ export default function App() {
       ttsSocketRef.current!.send(JSON.stringify({
         type: "speak",
         text,
+        generation,
       }));
     } catch (error) {
       speech.settled = true;
@@ -654,9 +719,19 @@ export default function App() {
     const timeout = window.setTimeout(() => finish(false), 15000);
     socket.onmessage = (event: MessageEvent) => {
       if (typeof event.data !== "string") return;
-      let payload: { type?: string; text?: string; message?: string };
+      let payload: {
+        type?: string;
+        text?: string;
+        message?: string;
+        detected_at?: number;
+      };
       try {
-        payload = JSON.parse(event.data) as { type?: string; text?: string; message?: string };
+        payload = JSON.parse(event.data) as {
+          type?: string;
+          text?: string;
+          message?: string;
+          detected_at?: number;
+        };
       } catch {
         return;
       }
@@ -664,7 +739,23 @@ export default function App() {
       if (payload.type === "ready") {
         finish(true);
       } else if (payload.type === "interruption") {
-        if (assistantSpeakingRef.current) stopAssistantSpeech();
+        const speechCandidateAt = speechStartCandidateAtRef.current;
+        if (speechCandidateAt !== null) {
+          console.info(
+            "[VAD] Local speech candidate-to-detection latency_ms:",
+            (performance.now() - speechCandidateAt).toFixed(1),
+          );
+        }
+        speechStartCandidateAtRef.current = null;
+        speechStartCandidateGapSamplesRef.current = 0;
+        if (assistantSpeakingRef.current) stopAssistantSpeech(payload.detected_at);
+      } else if (payload.type === "idle") {
+        if (!assistantSpeakingRef.current && !busyRef.current && activeRef.current) {
+          const prompt = "Are you still there? Take your time.";
+          busyRef.current = true;
+          addMessage("Bajaj assistant", prompt);
+          void speakAndResume(prompt);
+        }
       } else if (payload.type === "transcript" && payload.text) {
         void processRecognizedTranscript(payload.text);
       } else if (payload.type === "error") {
@@ -695,6 +786,25 @@ export default function App() {
       }
 
       const samples = event.inputBuffer.getChannelData(0);
+      let sumSquares = 0;
+      for (let index = 0; index < samples.length; index += 1) {
+        sumSquares += samples[index] * samples[index];
+      }
+      const rms = Math.sqrt(sumSquares / samples.length);
+      const pcmSampleCount = Math.floor(
+        samples.length / (audioContext.sampleRate / TARGET_SAMPLE_RATE),
+      );
+      if (assistantSpeakingRef.current && rms >= INTERRUPTION_RMS_THRESHOLD) {
+        speechStartCandidateAtRef.current ??= performance.now();
+        speechStartCandidateGapSamplesRef.current = 0;
+      } else if (speechStartCandidateAtRef.current !== null) {
+        speechStartCandidateGapSamplesRef.current += pcmSampleCount;
+        if (speechStartCandidateGapSamplesRef.current > INTERRUPTION_MAX_GAP_SAMPLES) {
+          speechStartCandidateAtRef.current = null;
+          speechStartCandidateGapSamplesRef.current = 0;
+        }
+      }
+
       const voiceSocket = voiceSocketRef.current;
       if (voiceSocket?.readyState === WebSocket.OPEN) {
         const pcm = floatToPcm16(samples, audioContext.sampleRate);
@@ -706,15 +816,7 @@ export default function App() {
         return;
       }
 
-      let sumSquares = 0;
-      for (let index = 0; index < samples.length; index += 1) {
-        sumSquares += samples[index] * samples[index];
-      }
-      const rms = Math.sqrt(sumSquares / samples.length);
       let alreadyCaptured = false;
-      const pcmSampleCount = Math.floor(
-        samples.length / (audioContext.sampleRate / TARGET_SAMPLE_RATE),
-      );
       if (
         !assistantSpeakingRef.current &&
         !speechStartedRef.current &&

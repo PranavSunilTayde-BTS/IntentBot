@@ -1,11 +1,12 @@
 import asyncio
 import threading
+import time
 from types import SimpleNamespace
 
+import pytest
 from fastapi.testclient import TestClient
 from pipecat.frames.frames import (
     InputAudioRawFrame,
-    InterruptionFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
 )
@@ -47,8 +48,12 @@ def test_pipecat_vad_collector_segments_audio_and_requests_interruption() -> Non
             FrameDirection.DOWNSTREAM,
         )
 
-        assert (await events.get()) == {"type": "speech_started"}
-        assert (await events.get()) == {"type": "interruption"}
+        speech_started = await events.get()
+        interruption = await events.get()
+        assert speech_started["type"] == "speech_started"
+        assert interruption["type"] == "interruption"
+        assert isinstance(speech_started["detected_at"], float)
+        assert interruption["detected_at"] == speech_started["detected_at"]
         utterance = await events.get()
         assert utterance == {"type": "utterance", "audio": pre_roll + speech}
         assert all(direction == FrameDirection.DOWNSTREAM for _, direction in pushed_frames)
@@ -67,36 +72,81 @@ def test_pipecat_vad_session_starts_processes_audio_and_closes() -> None:
     asyncio.run(run())
 
 
-def test_streaming_tts_interruption_injects_pipecat_interruption_frame() -> None:
-    class FakeTask:
-        def __init__(self) -> None:
-            self.frames = []
+def test_pipecat_idle_timeout_emits_once_and_rearms_after_customer_speech() -> None:
+    async def run() -> None:
+        session = PipecatVADSession(idle_timeout_secs=0.05)
+        await session.start()
+        try:
+            session.set_assistant_speaking(True)
+            await asyncio.sleep(0.08)
+            assert session.events.empty()
 
-        async def queue_frame(self, frame) -> None:
-            self.frames.append(frame)
-            stopped_event.set()
+            session.set_assistant_speaking(False)
+            idle_event = await asyncio.wait_for(session.events.get(), timeout=0.2)
+            assert idle_event["type"] == "idle"
+            assert isinstance(idle_event["detected_at"], float)
 
+            with pytest.raises(asyncio.TimeoutError):
+                await asyncio.wait_for(session.events.get(), timeout=0.08)
+
+            await session.collector.process_frame(
+                VADUserStartedSpeakingFrame(),
+                FrameDirection.DOWNSTREAM,
+            )
+            assert (await session.events.get())["type"] == "speech_started"
+            await session.collector.process_frame(
+                VADUserStoppedSpeakingFrame(),
+                FrameDirection.DOWNSTREAM,
+            )
+
+            next_idle_event = await asyncio.wait_for(session.events.get(), timeout=0.2)
+            assert next_idle_event["type"] == "idle"
+        finally:
+            await session.close()
+
+    asyncio.run(run())
+
+
+def test_streaming_tts_interruption_uses_public_broadcast_and_discards_audio() -> None:
     class FakeRunnerTask:
         def done(self) -> bool:
             return False
 
-    stopped_event = asyncio.Event()
-    stopped_event.set()
+    class FakeCollector:
+        def __init__(self) -> None:
+            self.discarded = 0
+
+        def discard_pending_audio(self) -> int:
+            self.discarded += 3
+            return 3
+
+    class FakeTTS:
+        def __init__(self) -> None:
+            self.interruptions = 0
+
+        async def broadcast_interruption(self) -> None:
+            self.interruptions += 1
+
     session = StreamingAzureTTS.__new__(StreamingAzureTTS)
     session.generation = 0
     session.cancelled = False
     session.closed = False
     session.synthesis_active = True
-    session.collector = type("Collector", (), {"stopped_event": stopped_event})()
-    session.task = FakeTask()
+    session.active_response_id = 17
+    session.collector = FakeCollector()
+    session.tts = FakeTTS()
+    session.task = object()
     session.runner_task = FakeRunnerTask()
 
-    asyncio.run(session.interrupt())
+    discarded = asyncio.run(session.interrupt())
 
     assert session.cancelled is True
     assert session.generation == 1
-    assert len(session.task.frames) == 1
-    assert isinstance(session.task.frames[0], InterruptionFrame)
+    assert session.tts.interruptions == 1
+    assert session.collector.discarded == 3
+    assert session.active_response_id is None
+    assert session.synthesis_active is False
+    assert discarded == 3
 
 
 def test_endpoint_tts_interrupt_stops_azure_synthesis(monkeypatch) -> None:
@@ -170,9 +220,10 @@ def test_voice_websocket_streams_pcm_transcription_and_interruption(monkeypatch)
             self.assistant_speaking = speaking
 
         async def push_audio(self, pcm: bytes) -> None:
-            await self.events.put({"type": "speech_started"})
+            detected_at = time.monotonic()
+            await self.events.put({"type": "speech_started", "detected_at": detected_at})
             if self.assistant_speaking:
-                await self.events.put({"type": "interruption"})
+                await self.events.put({"type": "interruption", "detected_at": detected_at})
             await self.events.put({"type": "utterance", "audio": pcm})
 
         async def close(self) -> None:
@@ -200,11 +251,13 @@ def test_voice_websocket_streams_pcm_transcription_and_interruption(monkeypatch)
             websocket.send_bytes(pcm)
 
             received = [websocket.receive_json() for _ in range(3)]
-            assert received == [
-                {"type": "speech_started"},
-                {"type": "interruption"},
-                {"type": "transcript", "text": "Namaste"},
+            assert [event["type"] for event in received] == [
+                "speech_started",
+                "interruption",
+                "transcript",
             ]
+            assert received[0]["detected_at"] == received[1]["detected_at"]
+            assert received[2] == {"type": "transcript", "text": "Namaste"}
             websocket.send_text('{"type":"end_session"}')
 
     assert recognized_audio == [pcm]
@@ -225,12 +278,13 @@ def test_tts_websocket_handles_cancel_during_synthesis(monkeypatch) -> None:
         async def start(self) -> None:
             return None
 
-        async def speak(self, text, websocket) -> None:
+        async def speak(self, text, websocket, _response_id) -> None:
             await websocket.send_json({"type": "speak_started", "text": text})
             await asyncio.Future()
 
         async def interrupt(self) -> None:
             self.interruptions += 1
+            raise RuntimeError("interrupt callback timed out")
 
         async def close(self) -> None:
             self.closed = True
@@ -253,8 +307,13 @@ def test_tts_websocket_handles_cancel_during_synthesis(monkeypatch) -> None:
                 "type": "speak_started",
                 "text": "First answer",
             }
-            websocket.send_json({"type": "cancel"})
-            websocket.send_json({"type": "speak", "text": "Second answer"})
+            websocket.send_json({"type": "cancel", "generation": 1})
+            assert websocket.receive_json() == {
+                "type": "stop",
+                "generation": 1,
+                "discarded_chunks": 0,
+            }
+            websocket.send_json({"type": "speak", "text": "Second answer", "generation": 2})
             assert websocket.receive_json() == {
                 "type": "speak_started",
                 "text": "Second answer",
@@ -274,7 +333,7 @@ def test_tts_websocket_reports_synthesis_failure(monkeypatch) -> None:
         async def start(self) -> None:
             return None
 
-        async def speak(self, _text, _websocket) -> None:
+        async def speak(self, _text, _websocket, _response_id) -> None:
             raise RuntimeError("provider failure")
 
         async def interrupt(self) -> None:
@@ -298,5 +357,6 @@ def test_tts_websocket_reports_synthesis_failure(monkeypatch) -> None:
             websocket.send_json({"type": "speak", "text": "A reply"})
             assert websocket.receive_json() == {
                 "type": "error",
+                "generation": 1,
                 "message": "Assistant speech could not be generated. Please try again.",
             }

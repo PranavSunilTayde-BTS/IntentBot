@@ -904,9 +904,11 @@ def test_streaming_tts_sends_custom_endpoint_audio_in_chunks(monkeypatch) -> Non
 
     asyncio.run(streaming_tts.speak("Hello", websocket))
 
-    assert b"".join(websocket.binary_messages) == audio
+    header = (1).to_bytes(4, "big")
+    assert b"".join(chunk[4:] for chunk in websocket.binary_messages) == audio
+    assert all(chunk[:4] == header for chunk in websocket.binary_messages)
     assert all(len(chunk) <= 8192 for chunk in websocket.binary_messages)
-    assert websocket.json_messages == [{"type": "done"}]
+    assert websocket.json_messages == [{"type": "done", "generation": 1}]
 
 
 def test_trim_silence_preserves_available_trailing_silence() -> None:
