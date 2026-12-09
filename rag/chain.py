@@ -36,22 +36,29 @@ about personal loans, such as:
 - General loan process
 - Documents required
 - Loan terminology and concepts
+- General eligibility criteria or factors that affect eligibility
+- General factors that affect interest rates (for example, "What affects
+  the ROI?" or "What does the interest rate depend on?")
 
 Return:
 PERSONAL_LOAN_QUERY: followed by a concise English
 translation of the question.
 
 3. OTHER_QUERY:
-Questions about interest rates, eligibility, approval,
-credit score, loan offers, customer-specific financial
-details, or topics unrelated to general personal-loan
-information.
+Requests for the customer's own eligibility decision, approval
+likelihood, exact/personalized interest rate or loan offer, or other
+customer-specific financial details; also questions unrelated to
+general personal-loan information.
+
+Examples of OTHER_QUERY include "What exact ROI will I get?" and
+"Will my loan be approved?". Do not classify a general question about
+what affects rates or eligibility as OTHER_QUERY.
 
 Return exactly OTHER_QUERY.
 
 Do not answer the customer's question.
-If unsure whether it is a general personal-loan question
-or a restricted financial question, return OTHER_QUERY.
+If unsure whether the customer is asking for general information
+or a personal financial decision/quote, return OTHER_QUERY.
 """
             },
             {"role": "user", "content": message},
@@ -113,9 +120,14 @@ async def answer_question(
     deployment: str,
     question: str,
     search_query: str,
+    retrieved_results: list[dict] | None = None,
 ) -> str | None:
     """Answer only when the retrieved knowledge-base context supports an answer."""
-    results = retrieve_context(search_query, top_k=3)
+    results = (
+        retrieved_results
+        if retrieved_results is not None
+        else retrieve_context(search_query, top_k=3)
+    )
     if not results or results[0]["score"] <= 0:
         return None
 
@@ -130,8 +142,11 @@ async def answer_question(
                     "customer's question using only facts explicitly stated in the "
                     "retrieved context. If the context does not contain enough "
                     "information to answer, return exactly "
-                    f"{NO_SUPPORTED_ANSWER}. Never infer rates, approval, eligibility "
-                    "or other facts. Answer briefly in the same language as the "
+                    f"{NO_SUPPORTED_ANSWER}. You may explain general factors about "
+                    "rates or eligibility only when they are explicitly stated in "
+                    "the context. Never give an exact or personalized rate, predict "
+                    "approval, or decide an individual's eligibility. Never infer "
+                    "other facts. Answer briefly in the same language as the "
                     "customer. Do not use markdown."
                 ),
             },

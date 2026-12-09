@@ -22,11 +22,21 @@ from app.speech import (
     transcribe_azure_speech,
 )
 from rag.chain import answer_question, classify_customer_message
+from rag.pipecat_tools import search_personal_loan_knowledge
 
 MAX_AUDIO_BYTES = 1_000_000
 MAX_SILENCE_PROMPTS = 2
+MAX_OUT_OF_CONTEXT_PROMPTS = 3
 SILENCE_PROMPT_TEXT = "Kya aapko meri awaaz aa rahi hai?"
 FINAL_SILENCE_TEXT = "Mujhe lag raha hai ki aap is samay vyast hai. Aapka din shubh rahe."
+OUT_OF_CONTEXT_TEXT = (
+    "Maaf kijiye, main sirf personal loan se judi jaankari de sakti hoon. "
+    "Kripya personal loan ke baare mein poochhiye."
+)
+FINAL_OUT_OF_CONTEXT_TEXT = (
+    "Maaf kijiye, main sirf personal loan se judi jaankari mein madad kar sakti hoon. "
+    "Aapka samay dene ke liye dhanyavaad. Goodbye."
+)
 silence_sessions: dict[str, int] = {}
 
 
@@ -37,10 +47,13 @@ class ChatMessage(BaseModel):
 
 class ChatRequest(BaseModel):
     messages: List[ChatMessage] = Field(max_length=24)
+    out_of_context_count: int = Field(default=0, ge=0, le=MAX_OUT_OF_CONTEXT_PROMPTS)
 
 
 class ChatResponse(BaseModel):
     reply: str
+    out_of_context_count: int = 0
+    end_call: bool = False
 
 
 class SilenceRequest(BaseModel):
@@ -178,7 +191,7 @@ def create_app(settings: Settings = None) -> FastAPI:
         if request.messages and request.messages[-1].role != "user":
             raise HTTPException(status_code=400, detail="The last conversation message must be from the user")
         try:
-        #Below is RAG 
+            out_of_context_count = request.out_of_context_count
             if request.messages:
                 question = request.messages[-1].content
                 category, search_query = await classify_customer_message(
@@ -186,28 +199,38 @@ def create_app(settings: Settings = None) -> FastAPI:
                     active_settings.azure_openai_deployment,
                     question,
                 )
-                if category=="PERSONAL_LOAN_QUERY":
+                if category == "PERSONAL_LOAN_QUERY":
+                    retrieved_results = await search_personal_loan_knowledge(
+                        active_settings,
+                        search_query or question,
+                    )
                     answer = await answer_question(
                         azure_client,
                         active_settings.azure_openai_deployment,
                         question,
-                        search_query,
+                        search_query or question,
+                        retrieved_results=retrieved_results,
                     )
                     if answer is None:
+                        category = "OTHER_QUERY"
+                    else:
                         return ChatResponse(
-                                reply=(
-                                    "Mujhe maaf kijiye, mujhe is sawaal ka turant jawab nahi pata. Kya aap chahenge ki main team se aapki eligibility aur available options ke baare mein jaankari dilwa doon?"
-                                ),
-                            
-                                end_call=False,
-                            )
-    
-                    return ChatResponse(
-                        reply=answer,
-                        end_call=False,
-                    )
+                            reply=answer,
+                            out_of_context_count=out_of_context_count,
+                        )
 
-            
+                if category != "CONVERSATION":
+                    out_of_context_count += 1
+                    if out_of_context_count > MAX_OUT_OF_CONTEXT_PROMPTS:
+                        return ChatResponse(
+                            reply=FINAL_OUT_OF_CONTEXT_TEXT,
+                            out_of_context_count=out_of_context_count,
+                            end_call=True,
+                        )
+                    return ChatResponse(
+                        reply=OUT_OF_CONTEXT_TEXT,
+                        out_of_context_count=out_of_context_count,
+                    )
 
             result = await azure_client.chat.completions.create(
                 model=active_settings.azure_openai_deployment,
@@ -222,7 +245,8 @@ def create_app(settings: Settings = None) -> FastAPI:
             if not reply:
                 raise HTTPException(status_code=502, detail="Azure OpenAI returned an empty reply")
             return ChatResponse(
-                reply=reply
+                reply=reply,
+                out_of_context_count=out_of_context_count,
             )
         except HTTPException:
             raise

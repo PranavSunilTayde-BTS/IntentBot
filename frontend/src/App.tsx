@@ -10,7 +10,11 @@ type Speaker = "You" | "Bajaj assistant";
 type ChatRole = "user" | "assistant";
 type Message = { id: number; speaker: Speaker; text: string };
 type ChatTurn = { role: ChatRole; content: string };
-type AssistantReply = { reply: string; end_call: boolean };
+type AssistantReply = {
+  reply: string;
+  out_of_context_count: number;
+  end_call: boolean;
+};
 const TARGET_SAMPLE_RATE = 16000;
 const SPEECH_RMS_THRESHOLD = 0.012;
 const INTERRUPTION_RMS_THRESHOLD = 0.02;
@@ -80,17 +84,22 @@ function requestMicrophone(): Promise<MediaStream> {
 
 async function requestAssistantReply(
   messages: ChatTurn[],
+  outOfContextCount = 0,
 ): Promise<AssistantReply> {
   const response = await fetch("/api/chat", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ messages}),
+    body: JSON.stringify({
+      messages,
+      out_of_context_count: outOfContextCount,
+    }),
   });
   const result = (await response.json()) as Partial<AssistantReply> & { detail?: string };
   if (!response.ok) throw new Error(result.detail || "The Azure OpenAI request failed.");
   if (!result.reply) throw new Error("Azure OpenAI returned an empty reply.");
   return {
     reply: result.reply,
+    out_of_context_count: result.out_of_context_count ?? outOfContextCount,
     end_call: result.end_call ?? false,
   };
 }
@@ -302,6 +311,7 @@ export default function App() {
   const silenceSamplesRef = useRef(0);
   const speechStartedRef = useRef(false);
   const conversationRef = useRef<ChatTurn[]>([]);
+  const outOfContextCountRef = useRef(0);
   const activeRef = useRef(false);
   const mutedRef = useRef(false);
   const busyRef = useRef(false);
@@ -451,6 +461,7 @@ export default function App() {
       const cleanText = await requestAzureTranscription(audio);
       if (!activeRef.current) return;
       if (!cleanText) {
+        setErrorText("I couldn't hear that clearly. Please speak a little closer to the microphone and try again.");
         busyRef.current = false;
         if (activeRef.current) {
           startSilenceTimer();
@@ -462,8 +473,12 @@ export default function App() {
       await resetSilenceSession(silenceSessionIdRef.current);
       addMessage("You", cleanText);
       conversationRef.current = [...conversationRef.current, { role: "user", content: cleanText }];
-      const assistantReply = await requestAssistantReply(conversationRef.current);
+      const assistantReply = await requestAssistantReply(
+        conversationRef.current,
+        outOfContextCountRef.current,
+      );
       if (!activeRef.current) return;
+      outOfContextCountRef.current = assistantReply.out_of_context_count;
       conversationRef.current = [
         ...conversationRef.current,
         { role: "assistant", content: assistantReply.reply },
@@ -507,18 +522,10 @@ export default function App() {
       const pcmSampleCount = Math.floor(
         samples.length / (audioContext.sampleRate / TARGET_SAMPLE_RATE),
       );
-      if (
-        !assistantSpeakingRef.current &&
-        !speechStartedRef.current &&
-        !busyRef.current
-      ) {
-        const noiseFloor = noiseFloorRef.current;
-        if (noiseFloor === 0 || rms < noiseFloor * 1.5) {
-          noiseFloorRef.current = noiseFloor === 0
-            ? rms
-            : noiseFloor * 0.95 + rms * 0.05;
-        }
-      }
+      const speechThreshold = Math.max(
+        SPEECH_RMS_THRESHOLD,
+        noiseFloorRef.current * INTERRUPTION_NOISE_MULTIPLIER,
+      );
 
       if (assistantSpeakingRef.current && !speechStartedRef.current) {
         let zeroCrossings = 0;
@@ -579,11 +586,18 @@ export default function App() {
         return;
       }
 
-      const speechThreshold = Math.max(
-        SPEECH_RMS_THRESHOLD,
-        noiseFloorRef.current * INTERRUPTION_NOISE_MULTIPLIER,
-      );
       const voiced = rms >= speechThreshold;
+      if (
+        !assistantSpeakingRef.current &&
+        !speechStartedRef.current &&
+        !busyRef.current &&
+        !voiced
+      ) {
+        const noiseFloor = noiseFloorRef.current;
+        noiseFloorRef.current = noiseFloor === 0
+          ? rms
+          : noiseFloor * 0.95 + rms * 0.05;
+      }
       if (!voiced && !speechStartedRef.current) return;
 
       if (!alreadyCaptured) {
@@ -651,6 +665,7 @@ export default function App() {
     setErrorText("");
     setMessages([]);
     conversationRef.current = [];
+    outOfContextCountRef.current = 0;
     silencePromptCountRef.current = 0;
     silenceSessionIdRef.current = typeof crypto.randomUUID === "function"
       ? crypto.randomUUID()
@@ -670,7 +685,7 @@ export default function App() {
       await startMicrophoneCapture(microphoneStream);
       setSessionState("starting-assistant");
 
-      const greeting = await requestAssistantReply([]);
+      const greeting = await requestAssistantReply([], 0);
       if (!activeRef.current) return;
       conversationRef.current = [{ role: "assistant", content: greeting.reply }];
       addMessage("Bajaj assistant", greeting.reply);

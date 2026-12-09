@@ -59,6 +59,28 @@ def test_classifies_text_around_category_label() -> None:
     )
 
 
+def test_classifier_distinguishes_general_guidance_from_personal_decisions() -> None:
+    client = FakeAzureClient(
+        "PERSONAL_LOAN_QUERY: What factors affect personal loan interest rates?"
+    )
+
+    classification = asyncio.run(
+        chain.classify_customer_message(
+            client,
+            "deployment",
+            "मुझे आरओआई के बारे में बताओ।",
+        )
+    )
+    classifier_instructions = client.calls[0]["messages"][0]["content"]
+
+    assert classification == (
+        "PERSONAL_LOAN_QUERY",
+        "What factors affect personal loan interest rates?",
+    )
+    assert "General factors that affect interest rates" in classifier_instructions
+    assert "exact/personalized interest rate" in classifier_instructions
+
+
 def test_classifies_refusal_as_conversation() -> None:
     client = FakeAzureClient("CONVERSATION")
 
@@ -105,6 +127,43 @@ def test_answer_uses_retrieved_context_only(monkeypatch) -> None:
     assert answer == "Common documents include PAN Card and Aadhaar Card."
     assert client.calls[0]["model"] == "deployment"
     assert "PAN Card and Aadhaar Card" in client.calls[0]["messages"][1]["content"]
+
+
+def test_answer_allows_grounded_general_factors_but_blocks_personalized_decisions(
+    monkeypatch,
+) -> None:
+    client = FakeAzureClient(
+        "Interest rates depend on eligibility, credit profile, and lender policies."
+    )
+    monkeypatch.setattr(
+        chain,
+        "retrieve_context",
+        lambda _query, top_k: [
+            {
+                "text": (
+                    "The interest rate depends on customer eligibility, "
+                    "credit profile and applicable lender policies."
+                ),
+                "score": 0.8,
+            }
+        ],
+    )
+
+    answer = asyncio.run(
+        chain.answer_question(
+            client,
+            "deployment",
+            "What does the interest rate depend on?",
+            "What factors affect personal loan interest rates?",
+        )
+    )
+    answer_instructions = client.calls[0]["messages"][0]["content"]
+
+    assert answer == (
+        "Interest rates depend on eligibility, credit profile, and lender policies."
+    )
+    assert "general factors about" in answer_instructions
+    assert "Never give an exact or personalized rate" in answer_instructions
 
 
 def test_answer_returns_unsupported_when_knowledge_does_not_support_it(monkeypatch) -> None:

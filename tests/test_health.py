@@ -120,14 +120,26 @@ def test_unsupported_questions_are_answered_three_times_then_end_call(monkeypatc
             return None
 
     async def classify(_client, _deployment, _message):
-        return "translated customer question"
+        return "PERSONAL_LOAN_QUERY", "unsupported personal-loan detail"
 
-    async def no_kb_answer(_client, _deployment, _question, _search_query):
+    async def no_kb_answer(
+        _client,
+        _deployment,
+        _question,
+        _search_query,
+        retrieved_results=None,
+    ):
+        assert retrieved_results == []
         return None
 
     monkeypatch.setattr(main_module, "AsyncAzureOpenAI", FakeAzureClient)
     monkeypatch.setattr(main_module, "classify_customer_message", classify)
     monkeypatch.setattr(main_module, "answer_question", no_kb_answer)
+    monkeypatch.setattr(
+        main_module,
+        "search_personal_loan_knowledge",
+        lambda _settings, _query: asyncio.sleep(0, result=[]),
+    )
 
     settings = Settings(
         openai_api_key="test-azure-key",
@@ -148,7 +160,7 @@ def test_unsupported_questions_are_answered_three_times_then_end_call(monkeypatc
             )
             assert response.status_code == 200
             assert response.json() == {
-                "reply": "Sorry, I don't have that information available.",
+                "reply": main_module.OUT_OF_CONTEXT_TEXT,
                 "out_of_context_count": expected_count,
                 "end_call": False,
             }
@@ -179,14 +191,37 @@ def test_supported_customer_question_is_answered_by_rag(monkeypatch) -> None:
             return None
 
     async def classify_question(_client, _deployment, _message):
-        return "What documents are required for a personal loan?"
+        return "PERSONAL_LOAN_QUERY", "What documents are required for a personal loan?"
 
-    async def rag_answer(_client, _deployment, _question, _search_query):
+    async def rag_answer(
+        _client,
+        _deployment,
+        _question,
+        _search_query,
+        retrieved_results=None,
+    ):
+        assert retrieved_results == [
+            {"text": "Personal loan documents.", "source": "personal_loan.md", "score": 0.8}
+        ]
         return "Common documents include PAN Card and Aadhaar Card."
 
     monkeypatch.setattr(main_module, "AsyncAzureOpenAI", FakeAzureClient)
     monkeypatch.setattr(main_module, "classify_customer_message", classify_question)
     monkeypatch.setattr(main_module, "answer_question", rag_answer)
+    monkeypatch.setattr(
+        main_module,
+        "search_personal_loan_knowledge",
+        lambda _settings, _query: asyncio.sleep(
+            0,
+            result=[
+                {
+                    "text": "Personal loan documents.",
+                    "source": "personal_loan.md",
+                    "score": 0.8,
+                }
+            ],
+        ),
+    )
     settings = Settings(
         openai_api_key="test-azure-key",
         azure_speech_key="speech-test-key",
@@ -230,7 +265,7 @@ def test_conversational_message_keeps_out_of_context_count(monkeypatch) -> None:
             return None
 
     async def classify_conversation(_client, _deployment, _message):
-        return None
+        return "CONVERSATION", None
 
     monkeypatch.setattr(main_module, "AsyncAzureOpenAI", FakeAzureClient)
     monkeypatch.setattr(main_module, "classify_customer_message", classify_conversation)
@@ -658,23 +693,20 @@ def test_trim_silence_preserves_trailing_audio_for_stt_finalization() -> None:
 
 
 @pytest.mark.parametrize(
-    ("speech_endpoint", "expected_config"),
+    ("speech_endpoint", "expected_connection"),
     [
-        (None, {"subscription": "speech-test-key", "region": "eastus"}),
+        (None, {"region": "eastus"}),
         (
             "https://speech-resource.cognitiveservices.azure.com"
             "/tts/cognitiveservices/websocket/v1",
-            {
-                "subscription": "speech-test-key",
-                "endpoint": "wss://speech-resource.cognitiveservices.azure.com",
-            },
+            {"endpoint": "wss://speech-resource.cognitiveservices.azure.com"},
         ),
     ],
 )
-def test_azure_speech_transcription_uses_sdk_one_shot_recognition(
+def test_azure_speech_transcription_uses_one_shot_recognition(
     monkeypatch,
     speech_endpoint,
-    expected_config,
+    expected_connection,
 ) -> None:
     import app.speech as speech_module
 
@@ -684,30 +716,26 @@ def test_azure_speech_transcription_uses_sdk_one_shot_recognition(
         def __init__(self, **kwargs) -> None:
             calls["config"] = kwargs
 
-        @property
-        def speech_recognition_language(self):
-            return calls["language"]
-
-        @speech_recognition_language.setter
-        def speech_recognition_language(self, value):
-            calls["language"] = value
-
     class FakeAudioStreamFormat:
         def __init__(self, **kwargs) -> None:
-            calls["stream_format"] = kwargs
+            calls["format"] = kwargs
 
     class FakePushAudioInputStream:
-        def __init__(self, **kwargs) -> None:
-            calls["stream"] = kwargs
+        def __init__(self, stream_format) -> None:
+            calls["stream_format"] = stream_format
+            calls["stream"] = self
+            self.audio = bytearray()
+            self.closed = False
 
         def write(self, audio) -> None:
-            calls["audio"] = audio
+            self.audio.extend(audio)
 
         def close(self) -> None:
-            calls["stream_closed"] = True
+            self.closed = True
 
     class FakeAudioConfig:
         def __init__(self, **kwargs) -> None:
+            self.__dict__.update(kwargs)
             calls["audio_config"] = kwargs
 
     class FakeRecognizer:
@@ -715,12 +743,15 @@ def test_azure_speech_transcription_uses_sdk_one_shot_recognition(
             calls["recognizer"] = kwargs
 
         def recognize_once_async(self):
-            return SimpleNamespace(
-                get=lambda: SimpleNamespace(
-                    reason="recognized",
+            def get_result():
+                assert calls["stream"].closed
+                assert calls["stream"].audio == b"\x00\x00" * 1600
+                return SimpleNamespace(
+                    reason=speech_module.speechsdk.ResultReason.RecognizedSpeech,
                     text=" Namaste ",
                 )
-            )
+
+            return SimpleNamespace(get=get_result)
 
     monkeypatch.setattr(speech_module.speechsdk, "SpeechConfig", FakeSpeechConfig)
     monkeypatch.setattr(speech_module.speechsdk, "SpeechRecognizer", FakeRecognizer)
@@ -739,16 +770,6 @@ def test_azure_speech_transcription_uses_sdk_one_shot_recognition(
         "AudioConfig",
         FakeAudioConfig,
     )
-    monkeypatch.setattr(
-        speech_module.speechsdk,
-        "ResultReason",
-        SimpleNamespace(RecognizedSpeech="recognized"),
-    )
-    monkeypatch.setattr(
-        speech_module.speechsdk,
-        "audio",
-        speech_module.speechsdk.audio,
-    )
     settings = Settings(
         azure_speech_key="speech-test-key",
         azure_speech_region="eastus",
@@ -760,16 +781,17 @@ def test_azure_speech_transcription_uses_sdk_one_shot_recognition(
     )
 
     assert transcript == "Namaste"
-    assert calls["config"] == expected_config
-    assert calls["language"] == "hi-IN"
-    assert calls["stream_format"] == {
+    assert calls["config"] == {
+        "subscription": "speech-test-key",
+        **expected_connection,
+    }
+    assert calls["format"] == {
         "samples_per_second": 16000,
         "bits_per_sample": 16,
         "channels": 1,
     }
-    assert calls["audio"] == b"\x00\x00" * 1600
-    assert calls["stream_closed"]
-    assert calls["audio_config"]["stream"] is not None
+    assert calls["recognizer"]["audio_config"].stream is calls["stream"]
+    assert calls["recognizer"]["speech_config"] is not None
 
 
 def test_streaming_tts_uses_region_even_with_custom_endpoint(monkeypatch) -> None:

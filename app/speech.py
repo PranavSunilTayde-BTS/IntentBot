@@ -10,6 +10,7 @@ from starlette.websockets import WebSocketDisconnect, WebSocketDisconnected
 
 import azure.cognitiveservices.speech as speechsdk
 from pipecat.frames.frames import (
+    EndFrame,
     ErrorFrame,
     Frame,
     TTSAudioRawFrame,
@@ -40,6 +41,7 @@ class AudioCollector(FrameProcessor):
             elif isinstance(frame, ErrorFrame):
                 self.errors.append(frame.error)
         await self.push_frame(frame, direction)
+
 
 class PersistentAzureTTS:
 
@@ -194,10 +196,26 @@ async def transcribe_azure_speech(
     audio: bytes,
     settings: Settings,
 ) -> str:
-    audio = trim_silence(audio)
     if not audio or len(audio) % 2:
         raise ValueError("Audio must contain non-empty, 16-bit PCM samples")
 
+    input_samples = np.frombuffer(audio, dtype=np.int16).astype(np.int32)
+    input_peak = int(np.max(np.abs(input_samples))) if input_samples.size else 0
+    input_rms = float(np.sqrt(np.mean(np.square(input_samples)))) if input_samples.size else 0
+    audio = trim_silence(audio)
+    samples = np.frombuffer(audio, dtype=np.int16).astype(np.int32)
+    peak = int(np.max(np.abs(samples))) if samples.size else 0
+    rms = float(np.sqrt(np.mean(np.square(samples)))) if samples.size else 0
+    logger.debug(
+        "STT audio received: duration={:.2f}s peak={} rms={:.1f}; "
+        "after trim: duration={:.2f}s peak={} rms={:.1f}",
+        len(input_samples) / 16000,
+        input_peak,
+        input_rms,
+        len(samples) / 16000,
+        peak,
+        rms,
+    )
     return await asyncio.to_thread(_recognize_azure_speech, audio, settings)
 
 
@@ -219,9 +237,7 @@ def _recognize_azure_speech(audio: bytes, settings: Settings) -> str:
         bits_per_sample=16,
         channels=1,
     )
-    audio_stream = speechsdk.audio.PushAudioInputStream(
-        stream_format=stream_format
-    )
+    audio_stream = speechsdk.audio.PushAudioInputStream(stream_format)
     audio_config = speechsdk.audio.AudioConfig(stream=audio_stream)
     recognizer = speechsdk.SpeechRecognizer(
         speech_config=speech_config,
@@ -232,12 +248,21 @@ def _recognize_azure_speech(audio: bytes, settings: Settings) -> str:
         audio_stream.write(audio)
     finally:
         audio_stream.close()
-    result = recognition.get()
 
+    result = recognition.get()
     if result.reason == speechsdk.ResultReason.RecognizedSpeech:
         return result.text.strip()
     if result.reason == speechsdk.ResultReason.NoMatch:
-        logger.warning("Azure Speech did not recognize speech in the submitted audio")
+        samples = np.frombuffer(audio, dtype=np.int16).astype(np.int32)
+        peak = int(np.max(np.abs(samples))) if samples.size else 0
+        rms = float(np.sqrt(np.mean(np.square(samples)))) if samples.size else 0
+        logger.warning(
+            "Azure Speech returned no match for audio "
+            "(duration={:.2f}s, peak={}, rms={:.1f})",
+            len(samples) / 16000,
+            peak,
+            rms,
+        )
         return ""
     if result.reason == speechsdk.ResultReason.Canceled:
         details = result.cancellation_details
