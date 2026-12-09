@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import List, Literal, Optional
@@ -96,11 +97,13 @@ def create_app(settings: Settings = None) -> FastAPI:
         await websocket.accept()
         tts_session: StreamingAzureTTS | None = None
         speak_task: asyncio.Task | None = None
+        active_response_id: int | None = None
+        next_response_id = 0
 
-        async def speak_safely(text: str) -> None:
+        async def speak_safely(text: str, response_id: int) -> None:
             assert tts_session is not None
             try:
-                await tts_session.speak(text, websocket)
+                await tts_session.speak(text, websocket, response_id)
             except asyncio.CancelledError:
                 return
             except WebSocketDisconnect:
@@ -110,10 +113,72 @@ def create_app(settings: Settings = None) -> FastAPI:
                 try:
                     await websocket.send_json({
                         "type": "error",
+                        "generation": response_id,
                         "message": "Assistant speech could not be generated. Please try again.",
                     })
                 except Exception:
                     return
+
+        async def stop_speech(
+            requested_response_id: int | None = None,
+            vad_detected_at: float | None = None,
+            *,
+            notify_client: bool = True,
+        ) -> int:
+            nonlocal speak_task, active_response_id
+            response_id = active_response_id
+            if (speak_task is None or speak_task.done()) and response_id is None:
+                return 0
+            if (
+                requested_response_id is not None
+                and response_id is not None
+                and requested_response_id != response_id
+            ):
+                return 0
+
+            interrupt_started = time.monotonic()
+            discarded_chunks = 0
+            try:
+                if tts_session:
+                    result = await asyncio.wait_for(
+                        tts_session.interrupt(),
+                        timeout=4,
+                    )
+                    if isinstance(result, int) and not isinstance(result, bool):
+                        discarded_chunks = result
+            except asyncio.TimeoutError:
+                logger.warning("TTS interruption exceeded the 4 second WebSocket limit")
+            except Exception as error:
+                logger.warning("TTS interruption failed: {}", type(error).__name__)
+            finally:
+                if speak_task and not speak_task.done():
+                    speak_task.cancel()
+                    await asyncio.gather(speak_task, return_exceptions=True)
+                speak_task = None
+                active_response_id = None
+
+            cancellation_ms = (time.monotonic() - interrupt_started) * 1000
+            logger.info(
+                "TTS stopped; response_id={} cancellation_ms={:.1f} discarded_chunks={}",
+                response_id,
+                cancellation_ms,
+                discarded_chunks,
+            )
+            if vad_detected_at is not None and isinstance(vad_detected_at, (int, float)):
+                logger.info(
+                    "Interruption detected-to-TTS-stop latency_ms={:.1f}",
+                    max(0.0, (time.monotonic() - vad_detected_at) * 1000),
+                )
+            if notify_client and response_id is not None:
+                try:
+                    await websocket.send_json({
+                        "type": "stop",
+                        "generation": response_id,
+                        "discarded_chunks": discarded_chunks,
+                    })
+                except WebSocketDisconnect:
+                    pass
+            return discarded_chunks
 
         try:
             tts_session = StreamingAzureTTS(active_settings)
@@ -123,26 +188,47 @@ def create_app(settings: Settings = None) -> FastAPI:
             while True:
                 data = await websocket.receive_json()
                 command = data.get("type")
-                if command == "cancel":
-                    if speak_task and not speak_task.done():
-                        await tts_session.interrupt()
-                        speak_task.cancel()
-                        await asyncio.gather(speak_task, return_exceptions=True)
+                if command in ("cancel", "stop"):
+                    requested_response_id = data.get("generation")
+                    if requested_response_id is not None and (
+                        isinstance(requested_response_id, bool)
+                        or not isinstance(requested_response_id, int)
+                        or not 0 <= requested_response_id <= 0xFFFFFFFF
+                    ):
+                        await websocket.send_json({
+                            "type": "error",
+                            "message": "Invalid TTS response generation.",
+                        })
+                        continue
+                    detected_at = data.get("vad_detected_at")
+                    await stop_speech(requested_response_id, detected_at)
                     continue
 
                 if command == "speak":
                     if speak_task and not speak_task.done():
-                        await tts_session.interrupt()
-                        speak_task.cancel()
-                        await asyncio.gather(speak_task, return_exceptions=True)
+                        await stop_speech()
+                    response_id = data.get("generation")
+                    if response_id is None:
+                        next_response_id += 1
+                        response_id = next_response_id
+                    elif (
+                        isinstance(response_id, bool)
+                        or not isinstance(response_id, int)
+                        or not 0 <= response_id <= 0xFFFFFFFF
+                    ):
+                        await websocket.send_json({
+                            "type": "error",
+                            "message": "Invalid TTS response generation.",
+                        })
+                        continue
+                    active_response_id = response_id
                     speak_task = asyncio.create_task(
-                        speak_safely(str(data.get("text", "")))
+                        speak_safely(str(data.get("text", "")), response_id)
                     )
 
         except WebSocketDisconnect:
             logger.debug("TTS WebSocket client disconnected")
-            if tts_session:
-                await tts_session.interrupt()
+            await stop_speech(notify_client=False)
 
         except Exception as exc:
             logger.exception("TTS WebSocket error: {}", exc)
@@ -161,9 +247,7 @@ def create_app(settings: Settings = None) -> FastAPI:
 
         finally:
             async def cleanup_tts_session() -> None:
-                if speak_task and not speak_task.done():
-                    speak_task.cancel()
-                    await asyncio.gather(speak_task, return_exceptions=True)
+                await stop_speech(notify_client=False)
                 if tts_session:
                     await tts_session.close()
 
@@ -347,7 +431,22 @@ def create_app(settings: Settings = None) -> FastAPI:
                     transcription_tasks.add(task)
                     task.add_done_callback(transcription_tasks.discard)
                 else:
-                    await send_event({"type": event["type"]})
+                    if event["type"] == "speech_started":
+                        confirmation_ms = getattr(session, "vad_start_secs", None)
+                        if confirmation_ms is not None:
+                            logger.info(
+                                "[VAD] Speech-start frame emitted; configured_confirmation_ms={:.0f}",
+                                confirmation_ms * 1000,
+                            )
+                    if event["type"] == "interruption":
+                        logger.info("[VAD] Customer speech detected during assistant playback")
+                    elif event["type"] == "idle":
+                        logger.info("[VAD] Customer idle timeout reached")
+                    await send_event({
+                        key: value
+                        for key, value in event.items()
+                        if key != "audio"
+                    })
 
         try:
             session = PipecatVADSession()
@@ -362,6 +461,7 @@ def create_app(settings: Settings = None) -> FastAPI:
 
                 if message.get("bytes") is not None:
                     pcm = message["bytes"]
+                    logger.debug("[VOICE] Microphone PCM frame received; bytes={}", len(pcm))
                     if len(pcm) > 64_000:
                         await send_event({"type": "error", "message": "Audio frame exceeds the 64 KB limit."})
                         await websocket.close(code=1009)

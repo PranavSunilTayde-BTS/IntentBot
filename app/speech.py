@@ -2,6 +2,7 @@
 
 import asyncio
 import io
+import time
 import wave
 
 import numpy as np
@@ -421,7 +422,23 @@ class WebSocketAudioCollector(FrameProcessor):
     def __init__(self):
         super().__init__(name="WebSocketAudioCollector")
         self.audio_queue = asyncio.Queue()
-        self.stopped_event = asyncio.Event()
+        self.response_id: int | None = None
+
+    def start_response(self, response_id: int) -> None:
+        self.response_id = response_id
+        self.audio_queue = asyncio.Queue()
+
+    def discard_pending_audio(self) -> int:
+        discarded = 0
+        while True:
+            try:
+                item = self.audio_queue.get_nowait()
+            except asyncio.QueueEmpty:
+                break
+            if isinstance(item, tuple) and len(item) == 2 and isinstance(item[1], bytes):
+                discarded += 1
+        self.audio_queue.put_nowait(None)
+        return discarded
 
     async def process_frame(self, frame, direction):
         await super().process_frame(frame, direction)
@@ -429,18 +446,20 @@ class WebSocketAudioCollector(FrameProcessor):
         if direction == FrameDirection.DOWNSTREAM:
 
             if isinstance(frame, TTSAudioRawFrame):
-                self.audio_queue.put_nowait(frame.audio)
+                if self.response_id is not None:
+                    self.audio_queue.put_nowait((self.response_id, frame.audio))
 
             elif isinstance(frame, TTSStoppedFrame):
                 self.audio_queue.put_nowait(None)
-                self.stopped_event.set()
+
+            elif isinstance(frame, InterruptionFrame):
+                self.discard_pending_audio()
 
             elif isinstance(frame, ErrorFrame):
                 self.audio_queue.put_nowait(
                     RuntimeError(str(frame.error))
                 )
                 self.audio_queue.put_nowait(None)
-                self.stopped_event.set()
 
         await self.push_frame(frame, direction)
 
@@ -463,6 +482,7 @@ class StreamingAzureTTS:
         self.generation = 0
         self.cancelled = False
         self.closed = False
+        self.active_response_id: int | None = None
         if not self.endpoint_synthesis:
             self.collector = WebSocketAudioCollector()
             self.tts = self._create_tts()
@@ -501,14 +521,6 @@ class StreamingAzureTTS:
             sample_rate=24000,
         )
 
-        handle_interruption = getattr(tts, "_handle_interruption", None)
-        collector = getattr(self, "collector", None)
-        if callable(handle_interruption) and collector is not None:
-            async def handle_and_signal_interruption(frame, direction) -> None:
-                await handle_interruption(frame, direction)
-                collector.stopped_event.set()
-
-            tts._handle_interruption = handle_and_signal_interruption
         return tts
 
 
@@ -529,10 +541,14 @@ class StreamingAzureTTS:
             timeout=15,
         )
 
-    async def interrupt(self) -> None:
-        """Stop active synthesis through Pipecat's interruption frame."""
+    async def interrupt(self) -> int:
+        """Invalidate the active response and interrupt synthesis."""
         self.generation += 1
         self.cancelled = True
+        discarded_chunks = 0
+        if self.collector:
+            discarded_chunks = self.collector.discard_pending_audio()
+
         endpoint_synthesizer = getattr(self, "endpoint_synthesizer", None)
         if endpoint_synthesizer is not None:
             try:
@@ -540,24 +556,23 @@ class StreamingAzureTTS:
                 await asyncio.to_thread(stop_result.get)
             except Exception as error:
                 logger.debug("Endpoint TTS stop returned {}", type(error).__name__)
-        if self.task and self.runner_task and not self.runner_task.done():
-            if self.synthesis_active:
-                await self.task.queue_frame(InterruptionFrame())
-                try:
-                    await asyncio.wait_for(
-                        self.collector.stopped_event.wait(),
-                        timeout=5,
-                    )
-                except asyncio.TimeoutError as error:
-                    raise RuntimeError(
-                        "Pipecat TTS did not stop after an interruption"
-                    ) from error
+        if self.tts and self.task and self.runner_task and not self.runner_task.done():
+            try:
+                await asyncio.wait_for(self.tts.broadcast_interruption(), timeout=3)
+            except asyncio.TimeoutError:
+                logger.warning("Pipecat TTS interruption exceeded the 3 second limit")
+            except Exception as error:
+                logger.warning("Pipecat TTS interruption failed: {}", type(error).__name__)
+            finally:
                 self.synthesis_active = False
+        self.active_response_id = None
+        logger.info("TTS interruption complete; discarded {} queued audio chunks", discarded_chunks)
+        return discarded_chunks
 
     def _generation_is_active(self, generation: int) -> bool:
         return not self.closed and not self.cancelled and generation == self.generation
 
-    async def speak(self, text, websocket):
+    async def speak(self, text, websocket, response_id: int | None = None):
 
         if not text or not text.strip():
             return
@@ -566,6 +581,11 @@ class StreamingAzureTTS:
             self.generation += 1
             generation = self.generation
             self.cancelled = False
+            if response_id is None:
+                response_id = generation
+            if response_id < 0 or response_id > 0xFFFFFFFF:
+                raise ValueError("TTS response ID must fit in an unsigned 32-bit integer")
+            self.active_response_id = response_id
 
             if self.endpoint_synthesis:
                 synthesizer = None
@@ -582,29 +602,31 @@ class StreamingAzureTTS:
                             f"Azure Speech TTS synthesis failed: {details or 'request canceled'}"
                         )
                     audio = result.audio_data
-                    for offset in range(0, len(audio), 8192):
+                    for offset in range(0, len(audio), 8188):
                         if not self._generation_is_active(generation):
                             return
-                        await websocket.send_bytes(audio[offset:offset + 8192])
+                        chunk = audio[offset:offset + 8188]
+                        await websocket.send_bytes(response_id.to_bytes(4, "big") + chunk)
                     if self._generation_is_active(generation):
-                        await websocket.send_json({"type": "done"})
+                        await websocket.send_json({"type": "done", "generation": response_id})
                 except asyncio.CancelledError:
                     return
                 except Exception as exc:
                     if self._generation_is_active(generation):
                         await websocket.send_json({
                             "type": "error",
+                            "generation": response_id,
                             "message": str(exc),
                         })
                     raise
                 finally:
                     if self.endpoint_synthesizer is synthesizer:
                         self.endpoint_synthesizer = None
+                    if self.active_response_id == response_id:
+                        self.active_response_id = None
                 return
 
-            # Create a fresh queue for this response.
-            self.collector.audio_queue = asyncio.Queue()
-            self.collector.stopped_event.clear()
+            self.collector.start_response(response_id)
             audio_queue = self.collector.audio_queue
             self.synthesis_active = True
 
@@ -617,10 +639,7 @@ class StreamingAzureTTS:
                     if not self._generation_is_active(generation):
                         return
 
-                    item = await asyncio.wait_for(
-                        audio_queue.get(),
-                        timeout=30,
-                    )
+                    item = await asyncio.wait_for(audio_queue.get(), timeout=30)
 
                     # TTS response completed.
                     if item is None:
@@ -631,14 +650,18 @@ class StreamingAzureTTS:
                     if isinstance(item, Exception):
                         raise item
 
+                    item_response_id, audio = item
+                    if item_response_id != response_id:
+                        logger.debug("Discarding stale TTS chunk for response {}", item_response_id)
+                        continue
                     if not self._generation_is_active(generation):
                         return
 
                     # Send raw PCM audio immediately.
-                    await websocket.send_bytes(item)
+                    await websocket.send_bytes(response_id.to_bytes(4, "big") + audio)
 
                 if self._generation_is_active(generation):
-                    await websocket.send_json({"type": "done"})
+                    await websocket.send_json({"type": "done", "generation": response_id})
 
             except asyncio.CancelledError:
                 return
@@ -649,11 +672,15 @@ class StreamingAzureTTS:
                     try:
                         await websocket.send_json({
                             "type": "error",
+                            "generation": response_id,
                             "message": str(exc),
                         })
                     except Exception:
                         logger.debug("Unable to send TTS error to client")
                 raise
+            finally:
+                if self.active_response_id == response_id:
+                    self.active_response_id = None
 
     async def close(self):
 
@@ -695,9 +722,15 @@ class VoiceActivityCollector(FrameProcessor):
     MAX_UTTERANCE_BYTES = 16000 * 2 * 20
     MIN_UTTERANCE_BYTES = int(16000 * 2 * 0.25)
 
-    def __init__(self, events: asyncio.Queue) -> None:
+    def __init__(
+        self,
+        events: asyncio.Queue,
+        activity_event: asyncio.Event | None = None,
+    ) -> None:
         super().__init__(name="VoiceActivityCollector")
         self.events = events
+        self.activity_event = activity_event
+        self.idle_prompt_sent = False
         self.assistant_speaking = False
         self.in_speech = False
         self.pre_roll = bytearray()
@@ -718,14 +751,26 @@ class VoiceActivityCollector(FrameProcessor):
             elif isinstance(frame, VADUserStartedSpeakingFrame):
                 if not self.in_speech:
                     self.in_speech = True
+                    self.idle_prompt_sent = False
+                    if self.activity_event:
+                        self.activity_event.set()
                     self.utterance = bytearray(self.pre_roll)
                     self.pre_roll.clear()
-                    await self.events.put({"type": "speech_started"})
+                    detected_at = time.monotonic()
+                    await self.events.put({
+                        "type": "speech_started",
+                        "detected_at": detected_at,
+                    })
                     if self.assistant_speaking:
-                        await self.events.put({"type": "interruption"})
+                        await self.events.put({
+                            "type": "interruption",
+                            "detected_at": detected_at,
+                        })
             elif isinstance(frame, VADUserStoppedSpeakingFrame):
                 if self.in_speech:
                     self.in_speech = False
+                    if self.activity_event:
+                        self.activity_event.set()
                     utterance = bytes(self.utterance)
                     self.utterance.clear()
                     if len(utterance) >= self.MIN_UTTERANCE_BYTES:
@@ -737,15 +782,20 @@ class VoiceActivityCollector(FrameProcessor):
 class PipecatVADSession:
     """Long-lived Pipecat VAD pipeline for one browser microphone session."""
 
-    def __init__(self) -> None:
+    def __init__(self, idle_timeout_secs: float = 8.0) -> None:
+        if idle_timeout_secs <= 0:
+            raise ValueError("Idle timeout must be greater than zero")
+        self.idle_timeout_secs = idle_timeout_secs
         self.events: asyncio.Queue = asyncio.Queue()
-        self.collector = VoiceActivityCollector(self.events)
+        self.activity_event = asyncio.Event()
+        self.collector = VoiceActivityCollector(self.events, self.activity_event)
+        self.vad_start_secs = 0.25
         self.vad = VADProcessor(
             vad_analyzer=SileroVADAnalyzer(
                 sample_rate=16000,
                 params=VADParams(
                     confidence=0.7,
-                    start_secs=0.25,
+                    start_secs=self.vad_start_secs,
                     stop_secs=0.45,
                     min_volume=0.6,
                 ),
@@ -767,6 +817,7 @@ class PipecatVADSession:
         )
         self.runner = PipelineRunner(handle_sigint=False, handle_sigterm=False)
         self.runner_task: asyncio.Task | None = None
+        self.idle_task: asyncio.Task | None = None
         self.started = asyncio.Event()
         self.closed = False
 
@@ -778,12 +829,46 @@ class PipecatVADSession:
         self.runner_task = asyncio.create_task(self.runner.run(self.task))
         try:
             await asyncio.wait_for(self.started.wait(), timeout=15)
+            self.idle_task = asyncio.create_task(self._monitor_idle())
         except BaseException:
             await self.close()
             raise
 
     def set_assistant_speaking(self, speaking: bool) -> None:
         self.collector.assistant_speaking = speaking
+        self.activity_event.set()
+
+    async def _monitor_idle(self) -> None:
+        while not self.closed:
+            if (
+                self.collector.assistant_speaking
+                or self.collector.in_speech
+                or self.collector.idle_prompt_sent
+            ):
+                self.activity_event.clear()
+                await self.activity_event.wait()
+                continue
+
+            self.activity_event.clear()
+            try:
+                await asyncio.wait_for(
+                    self.activity_event.wait(),
+                    timeout=self.idle_timeout_secs,
+                )
+                continue
+            except asyncio.TimeoutError:
+                if (
+                    self.closed
+                    or self.collector.assistant_speaking
+                    or self.collector.in_speech
+                    or self.collector.idle_prompt_sent
+                ):
+                    continue
+                self.collector.idle_prompt_sent = True
+                await self.events.put({
+                    "type": "idle",
+                    "detected_at": time.monotonic(),
+                })
 
     async def push_audio(self, pcm: bytes) -> None:
         if self.closed:
@@ -798,6 +883,9 @@ class PipecatVADSession:
         if self.closed:
             return
         self.closed = True
+        if self.idle_task:
+            self.idle_task.cancel()
+            await asyncio.gather(self.idle_task, return_exceptions=True)
         if self.runner_task and not self.runner_task.done():
             try:
                 await self.task.cancel(reason="Voice WebSocket closed")
@@ -805,4 +893,3 @@ class PipecatVADSession:
             except (asyncio.TimeoutError, asyncio.CancelledError):
                 self.runner_task.cancel()
                 await asyncio.gather(self.runner_task, return_exceptions=True)
-
