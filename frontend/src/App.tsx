@@ -751,7 +751,7 @@ export default function App() {
         if (assistantSpeakingRef.current) stopAssistantSpeech(payload.detected_at);
       } else if (payload.type === "idle") {
         if (!assistantSpeakingRef.current && !busyRef.current && activeRef.current) {
-          const prompt = "Are you still there? Take your time.";
+          const prompt = "Kya ap line par hai?"; // "Are you on the line?" in Hindi 
           busyRef.current = true;
           addMessage("Bajaj assistant", prompt);
           void speakAndResume(prompt);
